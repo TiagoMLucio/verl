@@ -2116,14 +2116,18 @@ class PPOTrainer:
         """Denominator of traj-mean-token-mean: the trajectories with any supervised token in
         the update batch (the padding rows carry traj_id -1 and weight 0); with ``outcome_weight``,
         the trajectories the outcome term reads."""
+        return self._weighted_rows_and_trajectories(batch, weight_field)[1]
+
+    def _weighted_rows_and_trajectories(self, batch: KVBatchMeta, weight_field: str) -> tuple[int, int]:
+        """The rows of the update batch whose ``weight_field`` is positive, and the trajectories they belong to."""
         fields = tq.kv_batch_get(
             keys=batch.keys, partition_id=batch.partition_id, select_fields=[weight_field, "traj_id"]
         )
         weight, traj = fields[weight_field], fields["traj_id"]
         weight = (weight.to_padded_tensor(0.0) if weight.is_nested else weight).reshape(len(batch.keys), -1).sum(-1)
         traj = (traj.to_padded_tensor(-1) if traj.is_nested else traj).reshape(len(batch.keys), -1)[:, 0]
-        supervised = {int(t) for t, w in zip(traj.tolist(), weight.tolist(), strict=True) if w > 0 and t >= 0}
-        return len(supervised)
+        rows = [int(t) for t, w in zip(traj.tolist(), weight.tolist(), strict=True) if w > 0 and t >= 0]
+        return len(rows), len(set(rows))
 
     def _update_actor(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Update the actor network."""
@@ -2175,6 +2179,11 @@ class PPOTrainer:
             del extra_info["mini_batch_size"]
             extra_info["num_mini_batch"] = num_mini_batches
             extra_info["global_batch_size"] = len(batch.keys) // num_mini_batches
+            if self._outcome_term_on():
+                # outcome rows stay out of the distillation rows' count; each term divides by a step's share of its own
+                outcome_rows, outcome_trajectories = self._weighted_rows_and_trajectories(batch, "outcome_weight")
+                extra_info["global_batch_size"] = max(len(batch.keys) - outcome_rows, 1) / num_mini_batches
+                extra_info["outcome_trajectories"] = outcome_trajectories / num_mini_batches
         batch.extra_info.update(extra_info)
 
         output: TensorDict = self.actor_rollout_wg.update_actor(batch)

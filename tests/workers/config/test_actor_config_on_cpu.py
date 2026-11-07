@@ -298,9 +298,10 @@ class TestActorConfig(unittest.TestCase):
         self.assertIn("must be positive", str(cm.exception))
         config(loss_agg_mode="seq-mean-token-mean", ppo_num_mini_batches=4).validate(n_gpus=4, train_batch_size=128)
 
-    def test_the_outcome_term_needs_sdpo_and_traj_mean(self):
-        """success_nll_coef divides by the solved trajectories, which only traj-mean-token-mean keeps apart
-        from the distillation rows' count; a negative coefficient is refused on its own."""
+    def test_the_outcome_term_needs_sdpo_and_a_count_of_its_own(self):
+        """success_nll_coef divides by the solved trajectories apart from the distillation rows' count: one
+        optimizer step under traj-mean-token-mean, or seq-mean-token-mean split into a fixed number of steps;
+        a negative coefficient is refused on its own."""
 
         def config(coef, **overrides):
             kwargs = dict(
@@ -319,8 +320,23 @@ class TestActorConfig(unittest.TestCase):
 
         config(0.3).validate(n_gpus=4, train_batch_size=128)
         config(0.0, loss_agg_mode="token-mean").validate(n_gpus=4, train_batch_size=128)
+        config(0.3, loss_agg_mode="seq-mean-token-mean", ppo_num_mini_batches=4).validate(
+            n_gpus=4, train_batch_size=128
+        )
         with self.assertRaises(ValueError) as cm:
             config(0.3, loss_agg_mode="seq-mean-token-mean").validate(n_gpus=4, train_batch_size=128)
+        self.assertIn("needs ppo_num_mini_batches", str(cm.exception))
+        for mode in ("token-mean", "seq-mean-token-sum"):
+            with self.assertRaises(ValueError) as cm:
+                config(0.3, loss_agg_mode=mode, ppo_num_mini_batches=4).validate(n_gpus=4, train_batch_size=128)
+            self.assertIn("success_nll_coef needs", str(cm.exception))
+        with self.assertRaises(ValueError) as cm:
+            config(
+                0.3,
+                loss_agg_mode="seq-mean-token-mean",
+                ppo_num_mini_batches=4,
+                policy_loss=PolicyLossConfig(loss_mode="vanilla"),
+            ).validate(n_gpus=4, train_batch_size=128)
         self.assertIn("success_nll_coef needs", str(cm.exception))
         with self.assertRaises(ValueError) as cm:
             SelfDistillationConfig(success_nll_coef=-0.1)

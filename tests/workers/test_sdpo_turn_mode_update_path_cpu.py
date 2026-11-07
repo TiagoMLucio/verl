@@ -699,6 +699,31 @@ def test_the_outcome_term_adds_its_nll_to_the_distillation_loss(single_process_g
     assert metrics["outcome/grad_proxy_nll_term"] > 0 and metrics["self_distillation/grad_proxy_sd_term"] > 0
 
 
+def _seq_mean_outcome_update(coef, outcome_trajectories=None):
+    torch.manual_seed(0)
+    data = make_batch(loss_agg_mode="seq-mean-token-mean", outcome=True)
+    if outcome_trajectories is not None:
+        tu.assign_non_tensor(data, outcome_trajectories=outcome_trajectories)
+    return run_update(data, loss_agg_mode="seq-mean-token-mean", alpha=1.0, success_nll_coef=coef)
+
+
+def test_under_seq_mean_the_outcome_term_is_the_traj_mean_one(single_process_group, cpu_ops):
+    """The same solved row over the same trajectory count adds the same gradient under either mode; a step's
+    fractional share of the solved trajectories scales the term instead of being rounded."""
+    engines = [
+        _outcome_update(0.0)[0],
+        _outcome_update(0.3)[0],
+        _seq_mean_outcome_update(0.0)[0],
+        _seq_mean_outcome_update(0.3)[0],
+        _seq_mean_outcome_update(0.3, outcome_trajectories=0.5)[0],
+    ]
+    grads = list(zip(*map(_grads, engines), strict=True))
+    assert sum((seq_on - seq_base).abs().sum() for _, _, seq_base, seq_on, _ in grads) > 1e-4
+    for traj_base, traj_on, seq_base, seq_on, seq_half in grads:
+        torch.testing.assert_close(seq_on - seq_base, traj_on - traj_base, atol=1e-6, rtol=1e-4)
+        torch.testing.assert_close(seq_half - seq_base, 2 * (seq_on - seq_base), atol=1e-6, rtol=1e-4)
+
+
 def with_reference(data, shift=0.0, kl_trajectories=1):
     """The toy student's own log-prob of each response token as the reference, moved by ``shift``; the trainer's
     count of the trajectories the KL term reads (None ships none)."""

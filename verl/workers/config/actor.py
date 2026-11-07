@@ -335,14 +335,22 @@ class ActorConfig(BaseConfig):
                     f"ppo_mini_batch_size == data.train_batch_size (got {self.ppo_mini_batch_size} and "
                     f"{train_batch_size}) and ppo_epochs == 1 (got {self.ppo_epochs})"
                 )
-        if self.self_distillation.success_nll_coef > 0 and (
-            self.policy_loss.loss_mode != "sdpo" or self.loss_agg_mode != "traj-mean-token-mean"
-        ):
-            # under seq-mean the kept outcome rows would join the row count the distillation rows divide by
-            raise ValueError(
-                "self_distillation.success_nll_coef needs policy_loss.loss_mode=sdpo and "
-                f"loss_agg_mode=traj-mean-token-mean, got {self.policy_loss.loss_mode} and {self.loss_agg_mode}"
-            )
+        if self.self_distillation.success_nll_coef > 0:
+            if self.policy_loss.loss_mode != "sdpo" or self.loss_agg_mode not in (
+                "traj-mean-token-mean",
+                "seq-mean-token-mean",
+            ):
+                raise ValueError(
+                    "self_distillation.success_nll_coef needs policy_loss.loss_mode=sdpo and loss_agg_mode "
+                    "traj-mean-token-mean or seq-mean-token-mean, "
+                    f"got {self.policy_loss.loss_mode} and {self.loss_agg_mode}"
+                )
+            if self.loss_agg_mode == "seq-mean-token-mean" and self.ppo_num_mini_batches is None:
+                # the trainer splits each term's count over a known number of optimizer steps
+                raise ValueError(
+                    "self_distillation.success_nll_coef under loss_agg_mode=seq-mean-token-mean needs "
+                    "ppo_num_mini_batches"
+                )
         if not self.use_dynamic_bsz:
             if train_batch_size < self.ppo_mini_batch_size:
                 raise ValueError(

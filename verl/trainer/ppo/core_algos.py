@@ -1526,7 +1526,7 @@ def compute_outcome_nll_loss(
     outcome_weights: torch.Tensor,
     loss_agg_mode: str,
     dp_size: int,
-    global_batch_size: int,
+    global_batch_size: float,
     student_topk_log_probs: Optional[torch.Tensor] = None,
     student_topk_indices: Optional[torch.Tensor] = None,
     labels: Optional[torch.Tensor] = None,
@@ -1535,14 +1535,18 @@ def compute_outcome_nll_loss(
     weighted by ``outcome_weights`` (its share of its trajectory, 1 for a lone successful row; a signed
     group-relative weight turns the same term into a policy gradient) and averaged over the
     ``global_batch_size`` trajectories the term reads, as traj-mean-token-mean averages the
-    distillation rows over theirs.
+    distillation rows over theirs. Under seq-mean-token-mean the batch splits into several optimizer
+    steps and ``global_batch_size`` is each step's share of those trajectories, which may be fractional.
 
     Also returns summable pairs: the term's tokens and rows, its per-token NLL, and the size of the
     push each token gets, ``||onehot(y) - p||`` with ``p`` read off the student's top-k bins (the tail's
     many small probabilities add next to nothing to the square).
     """
-    if loss_agg_mode != "traj-mean-token-mean":
-        raise ValueError(f"the outcome term needs loss_agg_mode=traj-mean-token-mean, got {loss_agg_mode!r}")
+    if loss_agg_mode not in ("traj-mean-token-mean", "seq-mean-token-mean"):
+        raise ValueError(
+            f"the outcome term needs loss_agg_mode traj-mean-token-mean or seq-mean-token-mean, got {loss_agg_mode!r}"
+        )
+    trajectories = float(global_batch_size) if global_batch_size > 0 else 1.0
     mask = response_mask * outcome_mask
     weights = outcome_weights.reshape(-1).to(student_log_probs.dtype)
     nll = -student_log_probs
@@ -1551,7 +1555,7 @@ def compute_outcome_nll_loss(
         loss_mask=mask,
         loss_agg_mode=loss_agg_mode,
         dp_size=dp_size,
-        global_batch_size=max(int(global_batch_size), 1),
+        global_batch_size=trajectories,
         seq_weights=weights,
     )
     with torch.no_grad():
@@ -1570,7 +1574,7 @@ def compute_outcome_nll_loss(
             loss_mask=mask,
             loss_agg_mode=loss_agg_mode,
             dp_size=dp_size,
-            global_batch_size=max(int(global_batch_size), 1),
+            global_batch_size=trajectories,
             seq_weights=weights,
         )
         metrics = {

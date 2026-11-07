@@ -278,6 +278,44 @@ def test_a_fixed_mini_batch_count_splits_whatever_the_drop_keeps(monkeypatch, su
     assert update_batch.extra_info["global_batch_size"] == padded // 4
 
 
+@pytest.mark.parametrize(
+    "n_rows, supervised_rows, outcome_rows, padded, distillation_rows, outcome_trajectories",
+    [
+        pytest.param(128, 90, 20, 112, 23.0, 5.0, id="no condensation, 90 hinted, 20 solved"),
+        pytest.param(150, 30, 14, 48, 8.5, 1.75, id="condensed, 30 hinted rows, 14 solved rows of 7 trajectories"),
+    ],
+)
+def test_under_seq_mean_each_term_divides_by_a_step_share_of_its_own(
+    monkeypatch, n_rows, supervised_rows, outcome_rows, padded, distillation_rows, outcome_trajectories
+):
+    """Four optimizer steps per batch with the outcome term: the solved rows join the batch but not the rows the
+    distillation term divides by, and the outcome term divides by a quarter of its trajectories."""
+    trainer, batch, sent, _ = _trainer(
+        monkeypatch,
+        128,
+        n_rows,
+        supervised_rows,
+        outcome_rows=outcome_rows,
+        success_nll_coef=0.3,
+        loss_agg_mode="seq-mean-token-mean",
+        num_mini_batches=4,
+    )
+    update_batch = _update(trainer, batch, {})
+    assert sent == [update_batch] and len(update_batch) == padded
+    assert update_batch.extra_info["num_mini_batch"] == 4
+    assert update_batch.extra_info["global_batch_size"] == pytest.approx(distillation_rows)
+    assert update_batch.extra_info["outcome_trajectories"] == pytest.approx(outcome_trajectories)
+
+
+def test_under_seq_mean_no_outcome_count_ships_without_the_outcome_term(monkeypatch):
+    trainer, batch, _, _ = _trainer(
+        monkeypatch, 128, 128, 90, outcome_rows=20, loss_agg_mode="seq-mean-token-mean", num_mini_batches=4
+    )
+    update_batch = _update(trainer, batch, {})
+    assert len(update_batch) == 96 and update_batch.extra_info["global_batch_size"] == 24
+    assert "outcome_trajectories" not in update_batch.extra_info
+
+
 def test_no_kl_count_ships_without_the_kl_term(monkeypatch):
     trainer, batch, _, _ = _trainer(monkeypatch, 128, 128, 90)
     assert "kl_trajectories" not in _update(trainer, batch, {}).extra_info
