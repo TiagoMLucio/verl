@@ -288,13 +288,14 @@ def _raise_if_partly_on_the_grid(data, key, lens, resp_lens, seq_lens) -> None:
         )
 
 
-def truncate_rows_after_last_supervised_token(data) -> float:
+def truncate_rows_after_last_supervised_token(data, whole_rows: Optional[list[bool]] = None) -> float:
     """Cut every student row after its last supervised token; returns the kept token fraction.
 
     Attention is causal and only the hinted spans carry loss, so a position past a row's last
     supervised token reaches no position that does: the logits, the loss and the gradient at every
-    scored position are what the whole row would have given. Rows with no supervised token, and
-    rows already ending on one, come out untouched.
+    scored position are what the whole row would have given. Rows with no supervised token, rows
+    already ending on one, and rows ``whole_rows`` marks (another term reads all their tokens) come
+    out untouched.
     """
     mask, meta = data.get("self_distillation_mask", None), data.get("teacher_seq_meta", None)
     if mask is None or meta is None or not mask.is_nested or not meta.is_nested:
@@ -305,7 +306,7 @@ def truncate_rows_after_last_supervised_token(data) -> float:
     keep_lens = []
     for i, (row, resp_len, meta_row) in enumerate(zip(mask.unbind(), resp_lens, meta.unbind(), strict=True)):
         supervised = torch.nonzero(row).flatten()
-        if supervised.numel() == 0:
+        if supervised.numel() == 0 or (whole_rows is not None and whole_rows[i]):
             keep_lens.append(resp_len)
             continue
         keep = int(supervised[-1]) + 1

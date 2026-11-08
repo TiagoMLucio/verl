@@ -75,6 +75,10 @@ class SelfDistillationConfig(BaseConfig):
         success_nll_coef (float): Weight of the outcome term, the token-mean NLL of the student's own
             successful trajectories (reward >= success_reward_threshold, no hinted span) next to the
             distillation loss; 0 turns it off and keeps those rows out of the update.
+        pg_coef (float): Weight of a policy-gradient term next to the distillation loss: the policy loss of
+            ``policy_loss`` (PPO clip) with the estimator's advantages (GRPO's group-relative ones) over the
+            rows of groups whose attempts end on different scores. The loss is pg_coef x PG + SD, so under
+            Adam pg_coef = 1 / lambda is GRPO + lambda x SD. 0 is pure SDPO.
         teacher (dict): The teacher block: ``_target_`` plus the teacher's own options.
             ``verl.trainer.ppo.sdpo.RepromptTeacher`` is the paper's (a fresh prompt carrying a
             successful sibling's solution and the environment feedback); a project teacher
@@ -93,6 +97,7 @@ class SelfDistillationConfig(BaseConfig):
     is_clip: Optional[float] = None
     include_environment_feedback: bool = False
     success_nll_coef: float = 0.0
+    pg_coef: float = 0.0
     teacher: dict[str, Any] = field(default_factory=lambda: {"_target_": "verl.trainer.ppo.sdpo.RepromptTeacher"})
     _recursive_: bool = False
 
@@ -123,6 +128,8 @@ class SelfDistillationConfig(BaseConfig):
             raise ValueError(f"self_distillation.is_clip must be positive, got {self.is_clip}")
         if self.success_nll_coef is None or self.success_nll_coef < 0:
             raise ValueError(f"self_distillation.success_nll_coef must be >= 0, got {self.success_nll_coef}")
+        if self.pg_coef is None or self.pg_coef < 0:
+            raise ValueError(f"self_distillation.pg_coef must be >= 0, got {self.pg_coef}")
         if not self.teacher or "_target_" not in self.teacher:
             raise ValueError(
                 "self_distillation.teacher must carry a _target_ naming the teacher class "
@@ -351,6 +358,17 @@ class ActorConfig(BaseConfig):
                     "self_distillation.success_nll_coef under loss_agg_mode=seq-mean-token-mean needs "
                     "ppo_num_mini_batches"
                 )
+        if self.self_distillation.pg_coef > 0 and (
+            self.policy_loss.loss_mode != "sdpo"
+            or self.loss_agg_mode != "seq-mean-token-mean"
+            or self.ppo_num_mini_batches is None
+        ):
+            # the trainer splits the policy-gradient rows' count over a known number of optimizer steps
+            raise ValueError(
+                "self_distillation.pg_coef needs policy_loss.loss_mode=sdpo, loss_agg_mode=seq-mean-token-mean and "
+                f"ppo_num_mini_batches, got {self.policy_loss.loss_mode}, {self.loss_agg_mode} and "
+                f"{self.ppo_num_mini_batches}"
+            )
         if not self.use_dynamic_bsz:
             if train_batch_size < self.ppo_mini_batch_size:
                 raise ValueError(

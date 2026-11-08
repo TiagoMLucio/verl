@@ -342,6 +342,35 @@ class TestActorConfig(unittest.TestCase):
             SelfDistillationConfig(success_nll_coef=-0.1)
         self.assertIn("success_nll_coef must be >= 0", str(cm.exception))
 
+    def test_the_pg_term_needs_sdpo_seq_mean_and_a_step_count(self):
+        """pg_coef divides its rows by a known number of optimizer steps under seq-mean-token-mean."""
+
+        def config(**overrides):
+            kwargs = dict(
+                strategy="fsdp",
+                loss_agg_mode="seq-mean-token-mean",
+                ppo_num_mini_batches=4,
+                policy_loss=PolicyLossConfig(loss_mode="sdpo"),
+                ppo_mini_batch_size=128,
+                ppo_epochs=1,
+                ppo_micro_batch_size_per_gpu=1,
+                optim=OptimizerConfig(lr=0.1),
+                rollout_n=8,
+                self_distillation=SelfDistillationConfig(pg_coef=1.0),
+            )
+            kwargs.update(overrides)
+            return ActorConfig(**kwargs)
+
+        config().validate(n_gpus=4, train_batch_size=128)
+        for bad in (dict(ppo_num_mini_batches=None), dict(loss_agg_mode="token-mean"),
+                    dict(policy_loss=PolicyLossConfig(loss_mode="vanilla"))):
+            with self.assertRaises(ValueError) as cm:
+                config(**bad).validate(n_gpus=4, train_batch_size=128)
+            self.assertIn("pg_coef needs", str(cm.exception))
+        with self.assertRaises(ValueError) as cm:
+            SelfDistillationConfig(pg_coef=-1.0)
+        self.assertIn("pg_coef must be >= 0", str(cm.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

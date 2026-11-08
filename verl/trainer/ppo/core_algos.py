@@ -1600,21 +1600,24 @@ def compute_reference_kl_loss(
     """The KL term of an SDPO update: ``kl_penalty`` of the student's log-prob against the reference's on every
     response token the update keeps, each row's token-mean weighted by ``row_weights`` (its share of its
     trajectory) and averaged over the ``global_batch_size`` trajectories the update reads, as
-    traj-mean-token-mean averages the distillation rows over theirs.
+    traj-mean-token-mean averages the distillation rows over theirs. Under seq-mean-token-mean the rows are the
+    policy-gradient term's (weight 1) and ``global_batch_size`` an optimizer step's share of them, GRPO's own KL.
 
     Also returns summable pairs: the term's tokens and the size of the push each token gets,
     ``|d kl / d log p| * (1 - p)``, read off the realised token alone (the whole ``||onehot(y) - p||`` is at
     most sqrt(2) times that).
     """
-    if loss_agg_mode != "traj-mean-token-mean":
-        raise ValueError(f"the SDPO KL term needs loss_agg_mode=traj-mean-token-mean, got {loss_agg_mode!r}")
+    if loss_agg_mode not in ("traj-mean-token-mean", "seq-mean-token-mean"):
+        raise ValueError(
+            f"the SDPO KL term needs loss_agg_mode traj-mean-token-mean or seq-mean-token-mean, got {loss_agg_mode!r}"
+        )
     weights = row_weights.reshape(-1).to(log_probs.dtype)
     aggregate = partial(
         agg_loss,
         loss_mask=response_mask,
         loss_agg_mode=loss_agg_mode,
         dp_size=dp_size,
-        global_batch_size=max(int(global_batch_size), 1),
+        global_batch_size=float(global_batch_size) if global_batch_size > 0 else 1.0,
         seq_weights=weights,
     )
     loss = aggregate(loss_mat=kl_penalty(logprob=log_probs, ref_logprob=ref_log_probs, kl_penalty=kl_penalty_type))

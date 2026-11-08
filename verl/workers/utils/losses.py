@@ -240,6 +240,42 @@ def _sdpo_teacher_extractor(
     return {"topk_logps": (topk_logits - logsumexp).unsqueeze(0)}
 
 
+def compute_sdpo_policy_gradient(
+    log_probs: torch.Tensor,
+    old_log_probs: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    rollout_is_weights: Optional[torch.Tensor],
+    config: ActorConfig,
+    pg_rows: float,
+) -> tuple[torch.Tensor, dict[str, Any], torch.Tensor]:
+    """The policy-gradient term of an SDPO update: ``policy_loss``'s PPO-clip loss (GRPO's, with its clip ranges)
+    over every generated token, each row's token-mean averaged over the ``pg_rows`` rows (a step's share of the
+    rows whose group's scores differ; a row of any other group has advantage 0 and adds nothing). Also returns its
+    gradient-size proxy, ``|A| * (1 - p)`` of the realised token, aggregated the same way."""
+    saved = dict(config.global_batch_info)
+    config.global_batch_info["global_batch_size"] = pg_rows if pg_rows > 0 else 1.0
+    try:
+        loss, metrics = get_policy_loss_fn("vanilla")(
+            old_log_prob=old_log_probs,
+            log_prob=log_probs,
+            advantages=advantages,
+            response_mask=response_mask.bool(),
+            loss_agg_mode=config.loss_agg_mode,
+            config=config,
+            rollout_is_weights=rollout_is_weights,
+        )
+        with torch.no_grad():
+            push = advantages.abs() * (1.0 - log_probs.detach().exp()).clamp(min=0.0)
+            term = agg_loss(
+                loss_mat=push, loss_mask=response_mask, loss_agg_mode=config.loss_agg_mode, **config.global_batch_info
+            )
+    finally:
+        config.global_batch_info.clear()
+        config.global_batch_info.update(saved)
+    return loss, metrics, term
+
+
 def sdpo_ppo_loss(
     config: ActorConfig,
     sdpo_config,
@@ -270,6 +306,8 @@ def sdpo_ppo_loss(
     # calls and the teacher_logprob_fn).
     outcome_coef = float(getattr(sdpo_config, "success_nll_coef", 0.0) or 0.0)
     outcome_on = outcome_coef > 0 and "outcome_mask" in data and "outcome_weight" in data
+    pg_coef = float(getattr(sdpo_config, "pg_coef", 0.0) or 0.0)
+    pg_on = pg_coef > 0 and "advantages" in data
     kl_on = bool(getattr(config, "use_kl_loss", False))
     if kl_on and "ref_log_prob" not in data:
         raise ValueError("SDPO with use_kl_loss: the update batch carries no ref_log_prob.")
@@ -278,6 +316,7 @@ def sdpo_ppo_loss(
         for field in ("response_mask", "self_distillation_mask", "old_log_probs", "rollout_is_weights")
         + (("outcome_mask", "responses") if outcome_on else ())
         + (("ref_log_prob",) if kl_on else ())
+        + (("advantages",) if pg_on else ())
         if field in data
     ]
 
@@ -390,16 +429,46 @@ def sdpo_ppo_loss(
         loss_like["outcome/grad_proxy_nll_term"] = outcome_coef * outcome_term
         policy_loss = policy_loss + outcome_coef * outcome_loss
 
+    if pg_on:
+        if "all_label_log_probs" not in model_output:
+            raise ValueError("SDPO with pg_coef: the update's forward returned no all_label_log_probs.")
+        pg_rows = tu.get_non_tensor_data(data=data, key="pg_rows", default=None)
+        if pg_rows is None:
+            raise ValueError("SDPO with pg_coef: the batch carries no pg_rows count to average its rows over.")
+        pg_loss, pg_metrics, pg_term = compute_sdpo_policy_gradient(
+            log_probs=no_padding_2_padding(model_output["all_label_log_probs"], data),
+            old_log_probs=old_log_probs,
+            advantages=padded["advantages"],
+            response_mask=response_mask,
+            rollout_is_weights=rollout_is_weights,
+            config=config,
+            pg_rows=pg_rows,
+        )
+        metrics.update(pg_metrics)
+        loss_like["pg/loss"] = pg_loss.detach()
+        loss_like["pg/grad_proxy_pg_term"] = pg_coef * pg_term
+        policy_loss = policy_loss + pg_coef * pg_loss
+
     if kl_on:
         if "all_label_log_probs" not in model_output:
             raise ValueError("SDPO with use_kl_loss: the update's forward returned no all_label_log_probs.")
-        if trace_weight is None:
-            raise ValueError("SDPO with use_kl_loss: the batch carries no trace_weight to weigh its rows by.")
-        kl_trajectories = tu.get_non_tensor_data(data=data, key="kl_trajectories", default=None)
-        if kl_trajectories is None:
-            raise ValueError("SDPO with use_kl_loss: the batch carries no kl_trajectories to average its rows over.")
-        # the rows the update reads: the hinted ones, and the outcome term's when it is on
-        kl_weights = trace_weight + row_weights("outcome_weight") if outcome_on else trace_weight
+        if config.loss_agg_mode == "seq-mean-token-mean":
+            if not pg_on:
+                raise ValueError("SDPO with use_kl_loss under seq-mean-token-mean reads the policy-gradient rows: "
+                                 "set self_distillation.pg_coef")
+            # GRPO's KL: every generated token of the rows its term reads, over a step's share of them
+            kl_weights = (padded["advantages"] != 0).any(-1).to(torch.float32)
+            kl_trajectories = pg_rows
+        else:
+            if trace_weight is None:
+                raise ValueError("SDPO with use_kl_loss: the batch carries no trace_weight to weigh its rows by.")
+            kl_trajectories = tu.get_non_tensor_data(data=data, key="kl_trajectories", default=None)
+            if kl_trajectories is None:
+                raise ValueError(
+                    "SDPO with use_kl_loss: the batch carries no kl_trajectories to average its rows over."
+                )
+            # the rows the update reads: the hinted ones, and the outcome term's when it is on
+            kl_weights = trace_weight + row_weights("outcome_weight") if outcome_on else trace_weight
         kl_loss, kl_metrics = compute_reference_kl_loss(
             log_probs=no_padding_2_padding(model_output["all_label_log_probs"], data),
             ref_log_probs=padded["ref_log_prob"],

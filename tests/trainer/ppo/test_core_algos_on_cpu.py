@@ -843,8 +843,11 @@ def test_the_reference_kl_is_the_mean_over_trajectories_of_their_token_mean():
 
     halved, _ = _reference_kl(log_probs, ref, mask, weights, global_batch_size=2)
     torch.testing.assert_close(halved, loss / 2)
-    with pytest.raises(ValueError, match="traj-mean-token-mean"):
-        _reference_kl(log_probs, ref, mask, weights, loss_agg_mode="seq-mean-token-mean")
+    # under seq-mean-token-mean the rows are the policy-gradient term's, the same arithmetic over its count
+    seq_mean, _ = _reference_kl(log_probs, ref, mask, weights, loss_agg_mode="seq-mean-token-mean")
+    torch.testing.assert_close(seq_mean, loss)
+    with pytest.raises(ValueError, match="seq-mean-token-mean"):
+        _reference_kl(log_probs, ref, mask, weights, loss_agg_mode="token-mean")
 
 
 def test_the_reference_kl_grad_proxy_is_its_log_prob_slope_times_one_minus_p():

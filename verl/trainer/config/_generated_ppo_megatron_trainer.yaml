@@ -168,6 +168,7 @@ actor_rollout_ref:
       is_clip: 2
       include_environment_feedback: true
       success_nll_coef: 0.0
+      pg_coef: 0.0
       _recursive_: false
       teacher:
         _target_: verl.trainer.ppo.sdpo.RepromptTeacher

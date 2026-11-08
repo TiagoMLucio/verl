@@ -301,6 +301,9 @@ self_distillation:
   # Weight of the token-mean NLL on the student's own successful, un-hinted trajectories (0 = off)
   success_nll_coef: 0.0
 
+  # Weight of a GRPO policy-gradient term next to the distillation (0 = pure SDPO; 1 / lambda = GRPO + lambda x SD)
+  pg_coef: 0.0
+
   # The teacher block (config group sdpo_teacher, selected in the trainer defaults) is built by
   # verl.trainer.ppo.sdpo.make_teacher with the tokenizer, not by hydra with the actor config
   _recursive_: false

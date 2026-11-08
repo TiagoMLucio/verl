@@ -274,6 +274,13 @@ def make_batch(
     return tu.get_tensordict(tensor_dict=tensor_dict, non_tensor_dict=non_tensor_dict)
 
 
+class _ActorConfig(SimpleNamespace):
+    """The actor config as the policy loss reads it: attributes, and ``get`` for the optional ones."""
+
+    def get(self, key, default=None):
+        return getattr(self, key, default)
+
+
 def run_update(
     data,
     loss_agg_mode="token-mean",
@@ -283,6 +290,7 @@ def run_update(
     success_nll_coef=0.0,
     kl_loss_coef=None,
     fused_student=False,
+    pg_coef=0.0,
 ):
     """Mirror ActorRolloutRefWorker.update_actor minus Ray/FSDP/TQ; ``dp_size`` fakes the rank count the
     loss is told, as if every rank held this same batch. ``kl_loss_coef`` turns use_kl_loss on (low_var_kl);
@@ -302,7 +310,7 @@ def run_update(
     )
     teacher_fn = partial(ActorRolloutRefWorker._compute_sdpo_teacher_logps_for_loss, worker)
 
-    actor_config = SimpleNamespace(
+    actor_config = _ActorConfig(
         global_batch_info={},
         loss_scale_factor=None,
         loss_agg_mode=loss_agg_mode,
@@ -310,8 +318,12 @@ def run_update(
         use_kl_loss=kl_loss_coef is not None,
         kl_loss_coef=kl_loss_coef or 0.0,
         kl_loss_type="low_var_kl",
+        clip_ratio=0.2,
+        clip_ratio_low=0.2,
+        clip_ratio_high=0.28,
+        clip_ratio_c=10.0,
     )
-    if kl_loss_coef is not None:
+    if kl_loss_coef is not None or pg_coef > 0:
         tu.assign_non_tensor(data, all_label_log_probs=True)
     sdpo_config = SimpleNamespace(
         full_logit_distillation=True,
@@ -320,6 +332,7 @@ def run_update(
         alpha=alpha,
         is_clip=2.0,
         success_nll_coef=success_nll_coef,
+        pg_coef=pg_coef,
     )
     loss_fn = partial(sdpo_ppo_loss, config=actor_config, sdpo_config=sdpo_config, teacher_logprob_fn=teacher_fn)
 
@@ -900,6 +913,89 @@ def _grads(engine):
 
 def _lens(data, key):
     return data[key].offsets().diff().tolist()
+
+
+def with_advantages(data, advantages, pg_rows):
+    """Each row's GRPO advantage on every response token, and the trainer's per-step count of the policy-gradient
+    rows."""
+    data["advantages"] = njt([torch.full((n,), float(a)) for n, a in zip(_lens(data, "responses"), advantages,
+                                                                          strict=True)])
+    tu.assign_non_tensor(data, pg_rows=pg_rows)
+    return data
+
+
+def _pg_update(coef, advantages=(-0.5, 1.0), pg_rows=2.0):
+    torch.manual_seed(0)
+    data = with_advantages(make_batch(loss_agg_mode="seq-mean-token-mean"), advantages, pg_rows)
+    return run_update(data, loss_agg_mode="seq-mean-token-mean", alpha=1.0, pg_coef=coef, fused_student=True)
+
+
+def test_a_zero_pg_coefficient_leaves_the_update_as_it_was(single_process_group, cpu_ops):
+    """Advantages in the batch change nothing while pg_coef is 0, and no policy-gradient metric appears."""
+    torch.manual_seed(0)
+    today_engine, today = run_update(make_batch(loss_agg_mode="seq-mean-token-mean"),
+                                     loss_agg_mode="seq-mean-token-mean", alpha=1.0, fused_student=True)
+    zero_engine, zero = _pg_update(0.0)
+    for a, b in zip(_grads(today_engine), _grads(zero_engine), strict=True):
+        assert torch.equal(a, b)
+    assert _pg_loss(today) == _pg_loss(zero)
+    assert not [k for k in zero["metrics"] if k.startswith("pg/")]
+
+
+def test_the_pg_term_is_linear_and_divides_by_its_own_row_count(single_process_group, cpu_ops):
+    """The policy-gradient push scales with pg_coef and inversely with the step's share of its rows, fractional
+    shares included; it reports its loss, its gradient-size proxy and PPO's clip metrics."""
+    base, one, two, half_rows = (_grads(_pg_update(c, pg_rows=r)[0])
+                                 for c, r in ((0.0, 2.0), (0.5, 2.0), (1.0, 2.0), (0.5, 1.0)))
+    assert sum((a - b).abs().sum() for a, b in zip(one, base, strict=True)) > 1e-6
+    for b, a1, a2, ah in zip(base, one, two, half_rows, strict=True):
+        torch.testing.assert_close(a2 - b, 2 * (a1 - b), atol=1e-6, rtol=1e-4)
+        torch.testing.assert_close(ah - b, 2 * (a1 - b), atol=1e-6, rtol=1e-4)
+    _, out = _pg_update(0.5)
+    summed = _summed(out)
+    assert summed["pg/grad_proxy_pg_term"] > 0 and "pg/loss" in summed
+    assert "actor/pg_clipfrac" in out["metrics"] and "actor/ppo_kl" in out["metrics"]
+
+
+def test_rows_without_an_advantage_add_nothing_to_the_pg_term(single_process_group, cpu_ops):
+    base_engine, _ = _pg_update(0.0)
+    none_engine, none = _pg_update(0.5, advantages=(0.0, 0.0))
+    for a, b in zip(_grads(base_engine), _grads(none_engine), strict=True):
+        torch.testing.assert_close(a, b, atol=1e-7, rtol=0)
+    assert _summed(none)["pg/grad_proxy_pg_term"] == 0.0
+
+
+def _pg_kl_update(kl_loss_coef, shift=0.0, advantages=(-0.5, 1.0)):
+    torch.manual_seed(0)
+    data = with_advantages(make_batch(loss_agg_mode="seq-mean-token-mean"), advantages, 2.0)
+    data = with_reference(data, shift, kl_trajectories=None)
+    return run_update(data, loss_agg_mode="seq-mean-token-mean", alpha=1.0, pg_coef=0.5, kl_loss_coef=kl_loss_coef,
+                      fused_student=True)
+
+
+def test_under_seq_mean_the_kl_term_is_grpos_on_the_pg_rows(single_process_group, cpu_ops):
+    """The KL to the reference reads every generated token of the rows the policy-gradient term reads: zero where
+    the student is the reference, and a row without an advantage adds none."""
+    off_engine, _ = _pg_kl_update(None)
+    on_engine, on = _pg_kl_update(0.5)
+    assert _summed(on)["kl_loss"] == pytest.approx(0.0, abs=1e-6)
+    for a, b in zip(_grads(off_engine), _grads(on_engine), strict=True):
+        torch.testing.assert_close(a, b, atol=1e-6, rtol=0)
+    _, both = _pg_kl_update(0.5, shift=-1.0)
+    _, one = _pg_kl_update(0.5, shift=-1.0, advantages=(-0.5, 0.0))
+    assert _summed(both)["kl_loss"] > _summed(one)["kl_loss"] > 0
+
+
+def test_truncation_leaves_a_row_with_an_advantage_whole(single_process_group, cpu_ops):
+    """A hinted row the policy-gradient term reads keeps its tail; without the mark it is cut after its span."""
+    torch.manual_seed(0)
+    marked = make_batch(loss_agg_mode="seq-mean-token-mean")
+    assert truncate_rows_after_last_supervised_token(marked, whole_rows=[True, False]) == 1.0
+    assert _lens(marked, "responses") == [12, 9]
+    torch.manual_seed(0)
+    unmarked = make_batch(loss_agg_mode="seq-mean-token-mean")
+    truncate_rows_after_last_supervised_token(unmarked, whole_rows=[False, False])
+    assert _lens(unmarked, "responses") == [7, 9]
 
 
 def test_truncation_after_the_last_supervised_token_changes_nothing(single_process_group, cpu_ops):

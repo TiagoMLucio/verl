@@ -2057,6 +2057,10 @@ class PPOTrainer:
                 supervised = [
                     keep or bool(w.abs().sum() > 0) for keep, w in zip(supervised, weights.unbind(), strict=True)
                 ]
+            if self._pg_term_on():
+                # the policy-gradient term's advantages are group-relative: its groups stay whole
+                varied = self._rows_in_varied_groups(batch)
+                supervised = [keep or v for keep, v in zip(supervised, varied, strict=True)]
             metric = "self_distillation/dropped_unsupervised_rows"
         else:
             supervised = self._rows_in_varied_groups(batch)
@@ -2107,6 +2111,11 @@ class PPOTrainer:
             tq.kv_clear(keys=stray, partition_id=batch.partition_id)
             self.replay_buffer.remove(batch.partition_id, stray)
 
+    def _pg_term_on(self) -> bool:
+        cfg = self.config.actor_rollout_ref.actor.get("self_distillation", None)
+        loss_mode = self.config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla")
+        return cfg is not None and loss_mode == "sdpo" and cfg.get("pg_coef", 0.0) > 0
+
     def _outcome_term_on(self) -> bool:
         cfg = self.config.actor_rollout_ref.actor.get("self_distillation", None)
         loss_mode = self.config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla")
@@ -2118,15 +2127,19 @@ class PPOTrainer:
         the trajectories the outcome term reads."""
         return self._weighted_rows_and_trajectories(batch, weight_field)[1]
 
-    def _weighted_rows_and_trajectories(self, batch: KVBatchMeta, weight_field: str) -> tuple[int, int]:
-        """The rows of the update batch whose ``weight_field`` is positive, and the trajectories they belong to."""
+    def _weighted_rows(self, batch: KVBatchMeta, weight_field: str) -> list[int]:
+        """Per row of the update batch, its trajectory id when its ``weight_field`` is positive, else -1."""
         fields = tq.kv_batch_get(
             keys=batch.keys, partition_id=batch.partition_id, select_fields=[weight_field, "traj_id"]
         )
         weight, traj = fields[weight_field], fields["traj_id"]
         weight = (weight.to_padded_tensor(0.0) if weight.is_nested else weight).reshape(len(batch.keys), -1).sum(-1)
         traj = (traj.to_padded_tensor(-1) if traj.is_nested else traj).reshape(len(batch.keys), -1)[:, 0]
-        rows = [int(t) for t, w in zip(traj.tolist(), weight.tolist(), strict=True) if w > 0 and t >= 0]
+        return [int(t) if w > 0 and t >= 0 else -1 for t, w in zip(traj.tolist(), weight.tolist(), strict=True)]
+
+    def _weighted_rows_and_trajectories(self, batch: KVBatchMeta, weight_field: str) -> tuple[int, int]:
+        """The rows of the update batch whose ``weight_field`` is positive, and the trajectories they belong to."""
+        rows = [t for t in self._weighted_rows(batch, weight_field) if t >= 0]
         return len(rows), len(set(rows))
 
     def _update_actor(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
@@ -2179,11 +2192,21 @@ class PPOTrainer:
             del extra_info["mini_batch_size"]
             extra_info["num_mini_batch"] = num_mini_batches
             extra_info["global_batch_size"] = len(batch.keys) // num_mini_batches
-            if self._outcome_term_on():
-                # outcome rows stay out of the distillation rows' count; each term divides by a step's share of its own
-                outcome_rows, outcome_trajectories = self._weighted_rows_and_trajectories(batch, "outcome_weight")
-                extra_info["global_batch_size"] = max(len(batch.keys) - outcome_rows, 1) / num_mini_batches
-                extra_info["outcome_trajectories"] = outcome_trajectories / num_mini_batches
+            if self._outcome_term_on() or self._pg_term_on():
+                # rows kept only for another term stay out of the distillation rows' count; each term divides by a
+                # step's share of its own
+                other = [False] * len(batch.keys)
+                if self._outcome_term_on():
+                    outcome = self._weighted_rows(batch, "outcome_weight")
+                    other = [o or t >= 0 for o, t in zip(other, outcome, strict=True)]
+                    extra_info["outcome_trajectories"] = len({t for t in outcome if t >= 0}) / num_mini_batches
+                if self._pg_term_on():
+                    varied = self._rows_in_varied_groups(batch)
+                    other = [o or v for o, v in zip(other, varied, strict=True)]
+                    extra_info["pg_rows"] = max(sum(varied), 1) / num_mini_batches
+                sd = [t >= 0 for t in self._weighted_rows(batch, "trace_weight")]
+                extra_only = sum(o and not s for o, s in zip(other, sd, strict=True))
+                extra_info["global_batch_size"] = max(len(batch.keys) - extra_only, 1) / num_mini_batches
         batch.extra_info.update(extra_info)
 
         output: TensorDict = self.actor_rollout_wg.update_actor(batch)
@@ -2554,12 +2577,36 @@ def check_sdpo_kl(config) -> None:
         return
     if actor.self_distillation.get("teacher_regularization", "ema") == "trust_region":
         raise ValueError("SDPO with use_kl_loss: a trust-region teacher mixes the student into the reference.")
-    if actor.get("loss_agg_mode") != "traj-mean-token-mean":
-        raise ValueError("SDPO with use_kl_loss needs loss_agg_mode=traj-mean-token-mean.")
+    pg_on = actor.self_distillation.get("pg_coef", 0.0) > 0
+    seq_mean_pg = actor.get("loss_agg_mode") == "seq-mean-token-mean" and pg_on
+    if actor.get("loss_agg_mode") != "traj-mean-token-mean" and not seq_mean_pg:
+        raise ValueError(
+            "SDPO with use_kl_loss needs loss_agg_mode=traj-mean-token-mean, or seq-mean-token-mean with "
+            "self_distillation.pg_coef (the KL then reads the policy-gradient rows, as GRPO's)."
+        )
     if not model.get("use_fused_kernels", False) or model.get("use_chunked_lm_head", False):
         raise ValueError(
             "SDPO with use_kl_loss reads every position's log-prob off the fused kernel: "
             "it needs model.use_fused_kernels=true and model.use_chunked_lm_head off."
+        )
+
+
+def check_sdpo_pg(config) -> None:
+    """Refuse a policy-gradient term the SDPO update cannot compute: it needs group-relative advantages over several
+    attempts per prompt, and every position's log-prob off the fused kernel next to the span-only logits."""
+    if config.actor_rollout_ref.actor.self_distillation.get("pg_coef", 0.0) <= 0:
+        return
+    if config.algorithm.adv_estimator != core_algos.AdvantageEstimator.GRPO:
+        raise ValueError(
+            f"self_distillation.pg_coef needs algorithm.adv_estimator=grpo, got {config.algorithm.adv_estimator}"
+        )
+    if config.actor_rollout_ref.rollout.n < 2:
+        raise ValueError("self_distillation.pg_coef needs group-relative advantages: actor_rollout_ref.rollout.n > 1")
+    model = config.actor_rollout_ref.model
+    if not model.get("use_fused_kernels", False) or model.get("use_chunked_lm_head", False):
+        raise ValueError(
+            "self_distillation.pg_coef reads every position's log-prob off the fused kernel: it needs "
+            "model.use_fused_kernels=true and model.use_chunked_lm_head off"
         )
 
 
@@ -2579,6 +2626,7 @@ class TaskRunner:
         self_distillation_needs_ref = self_distillation_cfg is not None and loss_mode == "sdpo"
         if self_distillation_needs_ref:
             check_sdpo_kl(config)
+            check_sdpo_pg(config)
         if self_distillation_needs_ref and config.actor_rollout_ref.actor.strategy not in {"fsdp", "fsdp2"}:
             raise ValueError("SDPO currently supports FSDP/FSDP2 actor strategy only.")
 

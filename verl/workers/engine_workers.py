@@ -792,7 +792,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             response_tokens = _token_count(data["responses"])
             # the update pass only: compute_log_prob writes old_log_probs and entropy back on the
             # full response grid, which the reward, the advantage and the IS metrics index
-            truncate_rows_after_last_supervised_token(data)
+            whole = None
+            if self.sdpo_config.pg_coef > 0 and "advantages" in data.keys():
+                # the policy-gradient term reads every generated token of a row with an advantage
+                adv = data["advantages"]
+                adv = adv.to_padded_tensor(0.0) if adv.is_nested else adv
+                whole = (adv != 0).any(-1).tolist()
+            truncate_rows_after_last_supervised_token(data, whole_rows=whole)
             attach_response_keep_positions(data)
             kept_tokens = (_token_count(data["responses"]), response_tokens)
         # SDPO reads top-k and a logsumexp off the real logits, which the fused kernel
@@ -803,8 +809,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # bound them -- 43.8k tokens x 248320 x bf16 is a 20.26 GiB allocation.
         if self.sdpo_enabled:
             tu.assign_non_tensor(data, use_fused_kernels=False)
-            if self.config.actor.use_kl_loss:
-                # the KL term reads every kept position, the distillation only the hinted spans
+            if self.config.actor.use_kl_loss or self.sdpo_config.pg_coef > 0:
+                # the KL and policy-gradient terms read every position, the distillation only the hinted spans
                 tu.assign_non_tensor(data, all_label_log_probs=True)
         if self._chunked_distill_topk() is not None:
             tu.assign_non_tensor(data, chunked_distill_topk=self._chunked_distill_topk())
