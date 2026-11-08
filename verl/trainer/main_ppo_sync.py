@@ -214,16 +214,21 @@ def _final_segment_local_indices(keys: list[str]) -> list[int]:
     return [row for _, row in best.values()]
 
 
-def _session_scores_by_uid(keys: list[str], partition_id: str) -> dict[str, list[float]]:
-    """Each prompt uid's session scores, a session scoring its final segment's summed ``rm_scores``."""
+def _session_scores(keys: list[str], partition_id: str) -> dict[str, float]:
+    """Each session's score, its final segment's summed ``rm_scores``, keyed ``{uid}_{session_id}``."""
     final_keys = [keys[i] for i in _final_segment_local_indices(keys)]
     if not final_keys:
         return {}
     scores = tq.kv_batch_get(keys=final_keys, partition_id=partition_id, select_fields=["rm_scores"])["rm_scores"]
     scores = (scores.to_padded_tensor(0.0) if scores.is_nested else scores).reshape(len(final_keys), -1).sum(-1)
+    return {_session_key(key): score for key, score in zip(final_keys, scores.tolist(), strict=True)}
+
+
+def _session_scores_by_uid(keys: list[str], partition_id: str) -> dict[str, list[float]]:
+    """Each prompt uid's session scores, a session scoring its final segment's summed ``rm_scores``."""
     by_uid = defaultdict(list)
-    for key, score in zip(final_keys, scores.tolist(), strict=True):
-        by_uid[_parse_key(key)[0]].append(score)
+    for session, score in _session_scores(keys, partition_id).items():
+        by_uid[session.rsplit("_", 1)[0]].append(score)
     return by_uid
 
 
@@ -423,7 +428,8 @@ class ReplayBuffer:
                 last_liveness_check = time.monotonic()
 
     def sample_varied_groups(
-        self, partition_id: str, global_steps: int, num_groups: int, refill_fn, max_prompts: int = 0
+        self, partition_id: str, global_steps: int, num_groups: int, refill_fn, max_prompts: int = 0,
+        keep_all_fail: bool = False,
     ) -> tuple[KVBatchMeta, KVBatchMeta, dict]:
         """Sample ``num_groups`` prompt groups whose sessions end on different scores, refilling the others.
 
@@ -432,7 +438,8 @@ class ReplayBuffer:
         other groups still run, with at most ``num_groups`` prompts in flight. Once enough varied groups
         finished, dispatch stops and the groups still running are awaited. Varied groups are kept in dispatch
         order; set-aside groups fill a shortfall left when ``max_prompts`` (non-positive: no limit) or the
-        prompt source runs out.
+        prompt source runs out. With ``keep_all_fail`` the groups whose sessions all score zero are kept too, for a
+        term other than the advantages' (the distillation), and fill no shortfall.
 
         Returns:
             The kept rows, the rows of every other group of the step, and the refill metrics.
@@ -500,7 +507,10 @@ class ReplayBuffer:
                 continue
 
             keep = varied[:num_groups]
-            if len(keep) < num_groups:
+            all_fail = [uid for uid in order if uid in judged and judged[uid] and max(judged[uid]) <= 0]
+            if keep_all_fail:
+                keep += all_fail
+            elif len(keep) < num_groups:
                 keep += [uid for uid in order if uid in judged and not _varied(judged[uid])][: num_groups - len(keep)]
             kept = set(keep)
             kept_keys = [key for uid in keep for key in rows[uid]]
@@ -513,7 +523,8 @@ class ReplayBuffer:
                 "training/refill/all_pass_groups": sum(bool(s) and s[0] > 0 for s in unvaried),
                 "training/refill/all_fail_groups": sum(not s or s[0] <= 0 for s in unvaried),
                 "training/refill/surplus_varied_groups": max(0, len(varied) - num_groups),
-                "training/refill/no_signal_groups_kept": max(0, num_groups - len(varied)),
+                "training/refill/no_signal_groups_kept": max(0, num_groups - len(varied)) if not keep_all_fail else 0,
+                "training/refill/all_fail_groups_kept": len(all_fail) if keep_all_fail else 0,
                 "training/refill/score_mean": float(np.mean(session_scores)) if session_scores else 0.0,
             }
             return (
@@ -805,8 +816,9 @@ class PPOTrainer:
             return None
         if self.config.algorithm.adv_estimator != core_algos.AdvantageEstimator.GRPO:
             raise ValueError("algorithm.filter_groups needs algorithm.adv_estimator=grpo")
-        if self.config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla") == "sdpo":
-            raise ValueError("algorithm.filter_groups does not apply to the sdpo loss")
+        loss_mode = self.config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla")
+        if loss_mode == "sdpo" and not self._pg_term_on():
+            raise ValueError("algorithm.filter_groups under the sdpo loss needs its policy-gradient term (pg_coef > 0)")
         if filter_groups.get("metric", None) != "reward":
             raise ValueError("algorithm.filter_groups.metric must be 'reward': a session's final rm_scores")
         kept = self.config.data.train_batch_size
@@ -1991,6 +2003,8 @@ class PPOTrainer:
             config=self.config.algorithm,
         )
 
+        data.batch["advantages"] = self._route_advantages(data.batch["advantages"])
+
         # 4. write nested advantages and returns back to TransferQueue
         fields = ["advantages", "returns"]
         if self.config.algorithm.use_kl_in_reward:
@@ -2008,6 +2022,12 @@ class PPOTrainer:
         batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=output)
 
         return batch
+
+    def _route_advantages(self, advantages: torch.Tensor) -> torch.Tensor:
+        """With ``pg_failures`` off, the rows below their group's mean leave the policy-gradient term."""
+        if self._pg_term_on() and not self._pg_failures_on():
+            return advantages.clamp(min=0.0)
+        return advantages
 
     def _update_critic(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Update the critic network."""
@@ -2116,6 +2136,27 @@ class PPOTrainer:
         loss_mode = self.config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla")
         return cfg is not None and loss_mode == "sdpo" and cfg.get("pg_coef", 0.0) > 0
 
+    def _pg_failures_on(self) -> bool:
+        cfg = self.config.actor_rollout_ref.actor.get("self_distillation", None)
+        return cfg is None or cfg.get("pg_failures", True)
+
+    def _pg_rows_of(self, batch: KVBatchMeta) -> list[bool]:
+        """Per row, whether the policy-gradient term reads it: every row of a varied group, or with ``pg_failures`` off
+        only those whose session scores above its group's mean (a positive advantage)."""
+        varied = self._rows_in_varied_groups(batch)
+        if self._pg_failures_on():
+            return varied
+        real = [k for k, tag in zip(batch.keys, batch.tags, strict=True) if not tag.get("is_padding", False)]
+        sessions = _session_scores(real, batch.partition_id)
+        by_uid = defaultdict(list)
+        for session, score in sessions.items():
+            by_uid[session.rsplit("_", 1)[0]].append(score)
+        means = {uid: float(np.mean(scores)) for uid, scores in by_uid.items()}
+        return [
+            v and sessions.get(_session_key(key), float("-inf")) > means.get(_parse_key(key)[0], float("inf"))
+            for key, v in zip(batch.keys, varied, strict=True)
+        ]
+
     def _outcome_term_on(self) -> bool:
         cfg = self.config.actor_rollout_ref.actor.get("self_distillation", None)
         loss_mode = self.config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla")
@@ -2203,7 +2244,7 @@ class PPOTrainer:
                 if self._pg_term_on():
                     varied = self._rows_in_varied_groups(batch)
                     other = [o or v for o, v in zip(other, varied, strict=True)]
-                    extra_info["pg_rows"] = max(sum(varied), 1) / num_mini_batches
+                    extra_info["pg_rows"] = max(sum(self._pg_rows_of(batch)), 1) / num_mini_batches
                 sd = [t >= 0 for t in self._weighted_rows(batch, "trace_weight")]
                 extra_only = sum(o and not s for o, s in zip(other, sd, strict=True))
                 extra_info["global_batch_size"] = max(len(batch.keys) - extra_only, 1) / num_mini_batches
@@ -2513,6 +2554,7 @@ class PPOTrainer:
                     num_groups=num_groups,
                     refill_fn=self._refill_prompts,
                     max_prompts=self._refill["max_num_gen_batches"] * num_groups,
+                    keep_all_fail=self._pg_term_on(),
                 )
                 metrics.update(refill_metrics)
         self._abort_if_all_rollouts_failed(batch)

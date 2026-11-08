@@ -370,6 +370,10 @@ class TestActorConfig(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             SelfDistillationConfig(pg_coef=-1.0)
         self.assertIn("pg_coef must be >= 0", str(cm.exception))
+        with self.assertRaises(ValueError) as cm:
+            SelfDistillationConfig(pg_failures=False)
+        self.assertIn("pg_failures=False routes rows of the policy-gradient term", str(cm.exception))
+        self.assertFalse(SelfDistillationConfig(pg_coef=0.7, pg_failures=False).pg_failures)
 
 
 if __name__ == "__main__":

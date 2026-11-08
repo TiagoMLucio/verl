@@ -522,7 +522,7 @@ def test_grpo_drop_counts_only_each_session_final_segment(monkeypatch):
     assert metrics["training/dropped_zero_advantage_rows"] == 256 + 64
 
 
-def _sd_pg_trainer(monkeypatch, pg_coef):
+def _sd_pg_trainer(monkeypatch, pg_coef, pg_failures=True):
     """The GRPO groups of ``_mixed_every_third`` under the sdpo loss: every failed session carries a hinted turn
     (trace_weight 1), and with ``pg_coef`` the policy-gradient term reads the groups whose scores differ."""
     trainer, _, sent = _grpo_trainer(monkeypatch, _mixed_every_third, condensed_every=10**6)
@@ -539,26 +539,31 @@ def _sd_pg_trainer(monkeypatch, pg_coef):
     actor.policy_loss.loss_mode = "sdpo"
     actor.loss_agg_mode = "seq-mean-token-mean"
     actor.ppo_num_mini_batches = 4
-    actor.self_distillation = {"full_logit_distillation": False, "success_nll_coef": 0.0, "pg_coef": pg_coef}
+    actor.self_distillation = {
+        "full_logit_distillation": False, "success_nll_coef": 0.0, "pg_coef": pg_coef, "pg_failures": pg_failures
+    }
     tags = [{"seq_len": kv.store[k]["input_ids"].shape[0]} for k in keys]
     batch = trainer._balance_batch(KVBatchMeta(keys=keys, tags=tags, partition_id="train"), metrics={})
     return trainer, batch, sent
 
 
 @pytest.mark.parametrize(
-    "pg_coef, kept, padded, distillation_rows, pg_rows",
+    "pg_coef, pg_failures, kept, padded, distillation_rows, pg_rows",
     [
-        pytest.param(0.0, 147, 160, 40, None, id="pure SDPO: the hinted failures"),
-        pytest.param(1.0, 168, 176, 38.75, 21.0, id="with the pg term: mixed groups whole + all-fail hinted rows"),
+        pytest.param(0.0, True, 147, 160, 40, None, id="pure SDPO: the hinted failures"),
+        pytest.param(
+            1.0, True, 168, 176, 38.75, 21.0, id="with the pg term: mixed groups whole + all-fail hinted rows"
+        ),
+        pytest.param(1.0, False, 168, 176, 38.75, 5.25, id="pg on the passes only: groups still whole, 21 passes"),
     ],
 )
 def test_the_pg_term_keeps_its_groups_whole_and_counts_its_own_rows(
-    monkeypatch, pg_coef, kept, padded, distillation_rows, pg_rows
+    monkeypatch, pg_coef, pg_failures, kept, padded, distillation_rows, pg_rows
 ):
     """21 mixed tasks (one pass, three hinted failures each), 21 all-fail tasks (four hinted failures) and 22
     all-pass tasks: the pg term keeps every session of the mixed tasks, so its advantages see whole groups, and
     divides by a quarter of those 84 rows; the passing sessions it keeps stay out of the distillation's count."""
-    trainer, batch, sent = _sd_pg_trainer(monkeypatch, pg_coef)
+    trainer, batch, sent = _sd_pg_trainer(monkeypatch, pg_coef, pg_failures)
     metrics = {}
     update_batch = _update(trainer, batch, metrics)
     real = [k for k, t in zip(update_batch.keys, update_batch.tags, strict=True) if not t.get("is_padding")]
@@ -569,6 +574,22 @@ def test_the_pg_term_keeps_its_groups_whole_and_counts_its_own_rows(
     assert sent == [update_batch] and update_batch.extra_info["num_mini_batch"] == 4
     assert update_batch.extra_info["global_batch_size"] == pytest.approx(distillation_rows)
     assert update_batch.extra_info.get("pg_rows") == (pytest.approx(pg_rows) if pg_rows else None)
+
+
+@pytest.mark.parametrize(
+    "pg_coef, pg_failures, routed",
+    [
+        pytest.param(1.0, False, True, id="pg on the passes only: failures lose their negative advantage"),
+        pytest.param(1.0, True, False, id="pg on every row of a varied group"),
+        pytest.param(0.0, True, False, id="pure SDPO"),
+    ],
+)
+def test_advantages_below_the_group_mean_leave_the_pg_term_only_when_routed(monkeypatch, pg_coef, pg_failures, routed):
+    trainer, _, _ = _sd_pg_trainer(monkeypatch, pg_coef, pg_failures)
+    advantages = torch.tensor([[1.2, 1.2, 0.0], [-0.4, -0.4, -0.4], [0.0, 0.0, 0.0]])
+    out = trainer._route_advantages(advantages)
+    expected = advantages.clamp(min=0.0) if routed else advantages
+    assert torch.equal(out, expected)
 
 
 def test_sdpo_kl_under_seq_mean_needs_the_pg_term():

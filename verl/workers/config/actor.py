@@ -79,6 +79,9 @@ class SelfDistillationConfig(BaseConfig):
             ``policy_loss`` (PPO clip) with the estimator's advantages (GRPO's group-relative ones) over the
             rows of groups whose attempts end on different scores. The loss is pg_coef x PG + SD, so under
             Adam pg_coef = 1 / lambda is GRPO + lambda x SD. 0 is pure SDPO.
+        pg_failures (bool): Whether rows scoring below their group's mean (failed attempts) take the
+            policy-gradient term; False keeps it on the rows above the mean and leaves the failures their
+            distillation alone.
         teacher (dict): The teacher block: ``_target_`` plus the teacher's own options.
             ``verl.trainer.ppo.sdpo.RepromptTeacher`` is the paper's (a fresh prompt carrying a
             successful sibling's solution and the environment feedback); a project teacher
@@ -98,6 +101,7 @@ class SelfDistillationConfig(BaseConfig):
     include_environment_feedback: bool = False
     success_nll_coef: float = 0.0
     pg_coef: float = 0.0
+    pg_failures: bool = True
     teacher: dict[str, Any] = field(default_factory=lambda: {"_target_": "verl.trainer.ppo.sdpo.RepromptTeacher"})
     _recursive_: bool = False
 
@@ -130,6 +134,8 @@ class SelfDistillationConfig(BaseConfig):
             raise ValueError(f"self_distillation.success_nll_coef must be >= 0, got {self.success_nll_coef}")
         if self.pg_coef is None or self.pg_coef < 0:
             raise ValueError(f"self_distillation.pg_coef must be >= 0, got {self.pg_coef}")
+        if not self.pg_failures and self.pg_coef <= 0:
+            raise ValueError("self_distillation.pg_failures=False routes rows of the policy-gradient term: pg_coef > 0")
         if not self.teacher or "_target_" not in self.teacher:
             raise ValueError(
                 "self_distillation.teacher must carry a _target_ naming the teacher class "

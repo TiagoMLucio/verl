@@ -58,8 +58,10 @@ class Step:
             sent += 1
         return sent
 
-    def sample(self, num_groups, max_prompts=0):
-        return self.buffer.sample_varied_groups("train", self.step, num_groups, self.refill, max_prompts)
+    def sample(self, num_groups, max_prompts=0, keep_all_fail=False):
+        return self.buffer.sample_varied_groups(
+            "train", self.step, num_groups, self.refill, max_prompts, keep_all_fail=keep_all_fail
+        )
 
     def _poll(self, _):
         self.polls += 1
@@ -137,12 +139,15 @@ def test_a_failed_prompt_still_stops_sampling(monkeypatch):
         step.sample(num_groups=2)
 
 
-def _trainer(filter_groups, adv_estimator="grpo", loss_mode="vanilla", data=None):
+def _trainer(filter_groups, adv_estimator="grpo", loss_mode="vanilla", data=None, self_distillation=None):
     trainer = object.__new__(main_ppo_sync.PPOTrainer)
+    actor = {"policy_loss": {"loss_mode": loss_mode}}
+    if self_distillation is not None:
+        actor["self_distillation"] = self_distillation
     trainer.config = OmegaConf.create(
         {
             "algorithm": {"adv_estimator": adv_estimator, "filter_groups": filter_groups},
-            "actor_rollout_ref": {"actor": {"policy_loss": {"loss_mode": loss_mode}}},
+            "actor_rollout_ref": {"actor": actor},
             "data": data or {"train_batch_size": 64},
         }
     )
@@ -159,6 +164,23 @@ def test_a_step_that_sends_more_prompts_than_it_keeps_needs_no_refill(monkeypatc
     assert metrics["training/refill/surplus_varied_groups"] == 1
 
 
+def test_with_keep_all_fail_the_all_fail_groups_join_the_varied_ones_and_fill_no_shortfall(monkeypatch):
+    """Under the policy-gradient term next to the distillation, a step keeps its first varied groups for the advantages
+    and every group whose sessions all fail for the distillation; all-pass and surplus varied groups are dropped."""
+    step = Step(monkeypatch)
+    for uid, scores in zip("abcdefg", (FAIL, MIXED, PASS, MIXED, MIXED, MIXED, FAIL), strict=True):
+        step.dispatch(uid, scores, 1)
+    kept, dropped, metrics = step.sample(num_groups=3, max_prompts=3, keep_all_fail=True)
+    assert _uids(kept) == ["b", "d", "e", "a", "g"] and _uids(dropped) == ["c", "f"]
+    assert metrics["training/refill/all_fail_groups_kept"] == 2
+    assert metrics["training/refill/no_signal_groups_kept"] == 0
+    short = Step(monkeypatch)
+    for uid, scores in zip("abc", (FAIL, MIXED, PASS), strict=True):
+        short.dispatch(uid, scores, 1)
+    kept, dropped, _ = short.sample(num_groups=3, max_prompts=3, keep_all_fail=True)
+    assert _uids(kept) == ["b", "a"] and _uids(dropped) == ["c"], "no all-pass group fills the shortfall"
+
+
 def test_refill_settings_follow_algorithm_filter_groups():
     assert _trainer(None)._refill_settings() is None
     assert _trainer({"enable": False, "metric": "reward"})._refill_settings() is None
@@ -166,8 +188,10 @@ def test_refill_settings_follow_algorithm_filter_groups():
     assert _trainer(on)._refill_settings() == {"max_num_gen_batches": 3}
     with pytest.raises(ValueError, match="needs algorithm.adv_estimator=grpo"):
         _trainer(on, adv_estimator="gae")._refill_settings()
-    with pytest.raises(ValueError, match="does not apply to the sdpo loss"):
+    with pytest.raises(ValueError, match="needs its policy-gradient term"):
         _trainer(on, loss_mode="sdpo")._refill_settings()
+    sd_pg = _trainer(on, loss_mode="sdpo", self_distillation={"pg_coef": 0.7})
+    assert sd_pg._refill_settings() == {"max_num_gen_batches": 3}
     with pytest.raises(ValueError, match="metric must be 'reward'"):
         _trainer({"enable": True, "metric": "acc"})._refill_settings()
     assert _trainer(on, data={"train_batch_size": 64, "gen_batch_size": 96})._refill_settings()

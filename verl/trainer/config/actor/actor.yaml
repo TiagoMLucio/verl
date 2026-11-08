@@ -304,6 +304,9 @@ self_distillation:
   # Weight of a GRPO policy-gradient term next to the distillation (0 = pure SDPO; 1 / lambda = GRPO + lambda x SD)
   pg_coef: 0.0
 
+  # Whether failed attempts (below their group's mean) take the policy-gradient term; false leaves them the distillation
+  pg_failures: true
+
   # The teacher block (config group sdpo_teacher, selected in the trainer defaults) is built by
   # verl.trainer.ppo.sdpo.make_teacher with the tokenizer, not by hydra with the actor config
   _recursive_: false
