@@ -957,6 +957,20 @@ def test_the_pg_term_is_linear_and_divides_by_its_own_row_count(single_process_g
     assert "actor/pg_clipfrac" in out["metrics"] and "actor/ppo_kl" in out["metrics"]
 
 
+def test_each_pg_row_is_recorded_with_its_advantage_and_tokens(single_process_group, cpu_ops):
+    """The span export carries one pg record per row with an advantage: the advantage, every generated token of
+    the row (the hinted row's first token is an observation), and the step's row count."""
+    _, out = _pg_update(0.5, advantages=(-0.5, 1.0))
+    rows = [r for r in out["metrics"][SDPO_SPAN_ROWS_KEY] if r.get("term") == "pg"]
+    by_row = {r["row_id"]: r for r in rows}
+    assert sorted(by_row) == [0, 1]
+    assert by_row[0]["advantage"] == pytest.approx(-0.5) and by_row[0]["tokens"] == 11
+    assert by_row[1]["advantage"] == pytest.approx(1.0) and by_row[1]["tokens"] == 9
+    assert all(r["pg_rows"] == 2.0 and r["ratio"] > 0 for r in rows)
+    _, one = _pg_update(0.5, advantages=(0.0, 1.0))
+    assert [r["row_id"] for r in one["metrics"][SDPO_SPAN_ROWS_KEY] if r.get("term") == "pg"] == [1]
+
+
 def test_rows_without_an_advantage_add_nothing_to_the_pg_term(single_process_group, cpu_ops):
     base_engine, _ = _pg_update(0.0)
     none_engine, none = _pg_update(0.5, advantages=(0.0, 0.0))

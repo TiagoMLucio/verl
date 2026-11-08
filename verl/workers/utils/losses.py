@@ -240,6 +240,38 @@ def _sdpo_teacher_extractor(
     return {"topk_logps": (topk_logits - logsumexp).unsqueeze(0)}
 
 
+@torch.no_grad()
+def _pg_row_records(data, model_output, padded, response_mask, old_log_probs, pg_rows, kl_config) -> list[dict]:
+    """One record per row the policy-gradient term reads (a nonzero advantage), riding the span export so the
+    dump shows what each trajectory got: its advantage, its scored tokens, its mean PPO ratio, its KL to the
+    reference when that term is on, and the step's row count the term divides by."""
+    row_ids = tu.get(data, "row_id", default=None)
+    if row_ids is None:
+        return []
+    ids = (row_ids.to_padded_tensor(-1) if row_ids.is_nested else row_ids).reshape(-1).tolist()
+    mask = response_mask.float()
+    tokens = mask.sum(-1)
+    denom = tokens.clamp(min=1.0)
+    log_probs = no_padding_2_padding(model_output["all_label_log_probs"], data).float()
+    advantage = (padded["advantages"].float() * mask).sum(-1) / denom
+    ratio = ((log_probs - old_log_probs.float()).clamp(-20.0, 20.0).exp() * mask).sum(-1) / denom
+    kl = None
+    if kl_config is not None:
+        per_token = kl_penalty(logprob=log_probs, ref_logprob=padded["ref_log_prob"].float(),
+                               kl_penalty=kl_config.kl_loss_type)
+        kl = (per_token * mask).sum(-1) / denom
+    records = []
+    for i, row_id in enumerate(ids):
+        if row_id < 0 or tokens[i] == 0 or advantage[i] == 0:
+            continue
+        record = {"row_id": int(row_id), "term": "pg", "advantage": float(advantage[i]), "tokens": int(tokens[i]),
+                  "ratio": float(ratio[i]), "pg_rows": float(pg_rows)}
+        if kl is not None:
+            record["kl"] = float(kl[i])
+        records.append(record)
+    return records
+
+
 def compute_sdpo_policy_gradient(
     log_probs: torch.Tensor,
     old_log_probs: torch.Tensor,
@@ -448,6 +480,11 @@ def sdpo_ppo_loss(
         loss_like["pg/loss"] = pg_loss.detach()
         loss_like["pg/grad_proxy_pg_term"] = pg_coef * pg_term
         policy_loss = policy_loss + pg_coef * pg_loss
+        records = _pg_row_records(
+            data, model_output, padded, response_mask, old_log_probs, pg_rows, config if kl_on else None
+        )
+        if records:
+            metrics.setdefault(SDPO_SPAN_ROWS_KEY, []).extend(records)
 
     if kl_on:
         if "all_label_log_probs" not in model_output:
