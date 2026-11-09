@@ -144,6 +144,9 @@ def construct_minimal_padding_template(
         # sentinel: a synthetic row belongs to no trajectory, and inheriting the template's
         # id would fold it into a real trajectory's group
         template_sample["traj_id"] = torch.full_like(template_sample["traj_id"], -1)
+    if "row_id" in template_sample:
+        # the per-span export finds a row by this id: a copy would put the template's records on every pad
+        template_sample["row_id"] = torch.full_like(template_sample["row_id"], -1)
     if "self_distillation_mask" in template_sample:
         sd_mask = template_sample["self_distillation_mask"]
         template_sample["self_distillation_mask"] = (

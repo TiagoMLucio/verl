@@ -170,9 +170,11 @@ def test_padding_template_rebuilds_teacher_fields():
         rollout_log_probs=torch.zeros(9000),
         uid="real-0",
         num_turns=40,
+        row_id=torch.tensor([5]),
     )
     template, tag = construct_minimal_padding_template(source, {"seq_len": 9050}, eos_token_id=2)
 
+    assert template["row_id"].tolist() == [-1], "a pad carries no real row's per-span records"
     assert template["teacher_seq_meta"].tolist() == DEGENERATE_META
     assert template["teacher_input_ids"].shape[0] == 2
     assert template["self_distillation_mask"].tolist() == [0.0]
