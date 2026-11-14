@@ -18,7 +18,7 @@ import torch
 from tensordict import TensorDict
 
 from verl.utils import tensordict_utils as tu
-from verl.workers.engine.utils import postprocess_batch_func, prepare_micro_batches
+from verl.workers.engine.utils import budgeted_slots, postprocess_batch_func, prepare_micro_batches
 
 
 def _batch(seq_lens: list[int], micro_batch_size: int, force_group_size: int = 1) -> TensorDict:
@@ -104,4 +104,43 @@ def test_staggered_outputs_return_in_batch_order():
     ]
     restored = postprocess_batch_func(outputs, idx, data)["model_output"]["lens"]
     assert [int(row[0]) for row in restored.unbind()] == [1, 2, 3, 4]
+
+
+def _step_tokens(tokens, slots):
+    return [[tokens[r][slots[r][k]] for r in range(len(tokens))] for k in range(len(tokens[0]))]
+
+
+def test_a_budget_the_aligned_order_meets_moves_nothing():
+    tokens = [[90, 40, 10], [80, 30, 20], [70, 50, 5], [60, 20, 15]]
+    assert budgeted_slots(tokens, 300) == [[0, 1, 2]] * 4
+
+
+def test_a_budget_moves_only_the_steps_above_it():
+    """The measured shape: every rank's longest rows meet in the first steps and the rest is far below the budget."""
+    tokens = [[152, 124, 97, 83, 50, 43, 20, 8], [138, 117, 112, 109, 52, 42, 30, 14],
+              [130, 125, 106, 104, 50, 37, 25, 11], [145, 116, 96, 96, 55, 33, 29, 15]]
+    aligned = [sum(col) for col in zip(*tokens)]
+    assert aligned[0] == 565 and aligned[1] == 482
+    slots = budgeted_slots(tokens, 450)
+    steps = _step_tokens(tokens, slots)
+    assert max(sum(step) for step in steps) <= 450
+    assert all(sorted(rank) == list(range(8)) for rank in slots)
+    # the steps the budget did not touch keep every rank's own order
+    moved = sum(slots[r][k] != k for r in range(4) for k in range(8))
+    assert 0 < moved <= 8
+    # a step lasts as long as its longest micro-batch: far below a quarter turn's cost
+    cost = sum(max(step) for step in steps)
+    turned = sum(max(tokens[r][(k + 2 * r) % 8] for r in range(4)) for k in range(8))
+    assert sum(max(col) for col in zip(*tokens)) <= cost < turned
+
+
+def test_a_budget_no_order_meets_is_approached_and_ends():
+    tokens = [[100, 100], [100, 100]]
+    assert budgeted_slots(tokens, 150) == [[0, 1], [0, 1]]
+
+
+def test_one_rank_keeps_its_order_under_a_budget():
+    micro_batches, idx = prepare_micro_batches(_batch([5, 30, 10, 20], micro_batch_size=1), stagger=(0, 1), host_token_budget=12)
+    assert idx == [[1], [3], [2], [0]]
+    assert _row_ids(micro_batches) == idx
 

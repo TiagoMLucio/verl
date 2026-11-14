@@ -688,7 +688,8 @@ class FSDPEngine(BaseEngine):
         offloads = getattr(getattr(self, "model_config", None), "enable_activation_offload", False)
         stagger = (self.get_data_parallel_rank(), self.get_data_parallel_size()) if offloads and not forward_only else None
         micro_batches, indices = prepare_micro_batches(
-            data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True, stagger=stagger
+            data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True, stagger=stagger,
+            host_token_budget=getattr(getattr(self, "model_config", None), "activation_offload_max_tokens", None),
         )
 
         # the split-half gradient measurement (verl.utils.grad_split): half A is the first half of the micro-batches

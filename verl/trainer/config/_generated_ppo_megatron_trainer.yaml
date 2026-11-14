@@ -451,6 +451,7 @@ actor_rollout_ref:
     override_config: {}
     enable_gradient_checkpointing: true
     enable_activation_offload: false
+    activation_offload_max_tokens: null
     freeze_vision_tower: false
     use_remove_padding: true
     lora_rank: 0
@@ -682,6 +683,7 @@ critic:
     override_config: {}
     enable_gradient_checkpointing: true
     enable_activation_offload: false
+    activation_offload_max_tokens: null
     freeze_vision_tower: false
     use_remove_padding: true
     lora_rank: 0

@@ -116,6 +116,9 @@ class HFModelConfig(BaseConfig):
 
     enable_gradient_checkpointing: bool = True
     enable_activation_offload: bool = False
+    # Tokens whose offloaded activations the dp ranks may hold on the host in one micro-batch step. Unset, each rank
+    # starts its heaviest-first order a turn further in, which mixes long and short rows in every step.
+    activation_offload_max_tokens: Optional[int] = None
 
     # Drop the vision tower out of the autograd graph on a text-only workload. The dummy
     # image forward stays -- it is what keeps the module reachable -- but a frozen tower

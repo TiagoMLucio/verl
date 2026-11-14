@@ -62,12 +62,15 @@ def prepare_micro_batches(
     min_num_micro_batch=None,
     use_dynamic_bsz_balance=True,
     stagger=None,
+    host_token_budget=None,
 ):
     """
     Prepare micro batches from data.
 
     ``stagger`` is ``(this dp rank, dp ranks)`` when the ranks' static micro-batches hold a resource in common (the
-    host memory of offloaded activations): each rank then starts its heaviest-first order a turn further in.
+    host memory of offloaded activations). With ``host_token_budget`` the ranks keep their heaviest-first order and
+    move only the micro-batches that would put more tokens than that into one step; without it each rank starts its
+    order a turn further in.
     """
     use_dynamic_bsz = tu.get_non_tensor_data(data=data, key="use_dynamic_bsz", default=True)
     sp_size = tu.get_non_tensor_data(data=data, key="sp_size", default=1)
@@ -105,13 +108,71 @@ def prepare_micro_batches(
             if stagger is not None:
                 # aligned, a step holds every rank's heaviest rows at once and their sum is the peak
                 rank, ranks = stagger
-                turn = rank * num_micro_batches // ranks
-                batch_idx_list = batch_idx_list[turn:] + batch_idx_list[:turn]
+                slots = None
+                if host_token_budget:
+                    seq_lens = _seq_lens(data).long()
+                    mine = [int(seq_lens[idx].sum()) for idx in batch_idx_list]
+                    every = _gather_over_ranks(mine, ranks, dp_group)
+                    if len({len(tokens) for tokens in every}) == 1:
+                        slots = budgeted_slots(every, host_token_budget)[rank]
+                if slots is None:
+                    turn = rank * num_micro_batches // ranks
+                    slots = [*range(turn, num_micro_batches), *range(turn)]
+                batch_idx_list = [batch_idx_list[i] for i in slots]
             micro_batches = [tu.index_select_tensor_dict(data, idx) for idx in batch_idx_list]
         else:
             micro_batches = tu.chunk_tensordict(data, num_micro_batches)
             batch_idx_list = None
     return micro_batches, batch_idx_list
+
+
+def _gather_over_ranks(mine: list, ranks: int, dp_group) -> list:
+    """Every dp rank's list, in rank order."""
+    if ranks == 1:
+        return [mine]
+    every = [None] * ranks
+    torch.distributed.all_gather_object(every, mine, group=dp_group)
+    return every
+
+
+def budgeted_slots(tokens: list[list[int]], budget: int) -> list[list[int]]:
+    """Which of its micro-batches each rank runs at each step: ``tokens[r][i]`` is rank r's i-th micro-batch, heaviest
+    first, and the result's ``[r][k]`` the one it runs at step k. Every rank heaviest first is the fastest lockstep
+    order, since a step lasts as long as its longest micro-batch; from there, a step whose sum over the ranks exceeds
+    ``budget`` trades one micro-batch with a lighter step of the same rank, the trade that adds the least to the steps'
+    longest micro-batches, until it fits or no trade helps."""
+    ranks, steps = len(tokens), len(tokens[0])
+    slots = [list(range(steps)) for _ in range(ranks)]
+
+    def held(r, k):
+        return tokens[r][slots[r][k]]
+
+    sums = [sum(held(r, k) for r in range(ranks)) for k in range(steps)]
+
+    def longest(k, r=None, value=None):
+        return max(value if q == r else held(q, k) for q in range(ranks))
+
+    for k in range(steps):
+        while sums[k] > budget:
+            best = None
+            for r in range(ranks):
+                x = held(r, k)
+                for j in range(steps):
+                    y = held(r, j)
+                    if j == k or y >= x or sums[j] - y + x > budget:
+                        continue
+                    cost = longest(k, r, y) + longest(j, r, x) - longest(k) - longest(j)
+                    trade = (sums[k] - x + y > budget, cost, sums[k] - x + y, r, j)
+                    if best is None or trade < best:
+                        best = trade
+            if best is None:
+                break
+            _, _, _, r, j = best
+            x, y = held(r, k), held(r, j)
+            slots[r][k], slots[r][j] = slots[r][j], slots[r][k]
+            sums[k] += y - x
+            sums[j] += x - y
+    return slots
 
 
 def _seq_lens(data: TensorDict) -> torch.Tensor:
