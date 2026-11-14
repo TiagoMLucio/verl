@@ -684,8 +684,11 @@ class FSDPEngine(BaseEngine):
         tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens.item())
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
 
+        # offloaded activations of every rank sit in one host's memory until their backward
+        offloads = getattr(getattr(self, "model_config", None), "enable_activation_offload", False)
+        stagger = (self.get_data_parallel_rank(), self.get_data_parallel_size()) if offloads and not forward_only else None
         micro_batches, indices = prepare_micro_batches(
-            data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
+            data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True, stagger=stagger
         )
 
         # the split-half gradient measurement (verl.utils.grad_split): half A is the first half of the micro-batches

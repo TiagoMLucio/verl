@@ -61,9 +61,13 @@ def prepare_micro_batches(
     same_micro_num_in_dp=True,
     min_num_micro_batch=None,
     use_dynamic_bsz_balance=True,
+    stagger=None,
 ):
     """
     Prepare micro batches from data.
+
+    ``stagger`` is ``(this dp rank, dp ranks)`` when the ranks' static micro-batches hold a resource in common (the
+    host memory of offloaded activations): each rank then starts its heaviest-first order a turn further in.
     """
     use_dynamic_bsz = tu.get_non_tensor_data(data=data, key="use_dynamic_bsz", default=True)
     sp_size = tu.get_non_tensor_data(data=data, key="sp_size", default=1)
@@ -98,6 +102,11 @@ def prepare_micro_batches(
             batch_idx_list = [
                 order[k : k + micro_batch_size_per_gpu] for k in range(0, total_data_size, micro_batch_size_per_gpu)
             ]
+            if stagger is not None:
+                # aligned, a step holds every rank's heaviest rows at once and their sum is the peak
+                rank, ranks = stagger
+                turn = rank * num_micro_batches // ranks
+                batch_idx_list = batch_idx_list[turn:] + batch_idx_list[:turn]
             micro_batches = [tu.index_select_tensor_dict(data, idx) for idx in batch_idx_list]
         else:
             micro_batches = tu.chunk_tensordict(data, num_micro_batches)

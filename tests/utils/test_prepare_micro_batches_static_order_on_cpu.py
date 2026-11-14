@@ -69,3 +69,39 @@ def test_outputs_return_in_batch_order():
     restored = postprocess_batch_func(outputs, idx, data)["model_output"]["lens"]
     assert [int(row[0]) for row in restored.unbind()] == [1, 2, 3, 4]
     assert [row.shape[0] for row in restored.unbind()] == [5, 30, 10, 20]
+
+
+def test_staggered_ranks_start_a_turn_apart():
+    """Aligned, the ranks' heaviest rows meet in one step; a turn apart, every step holds one row of each weight."""
+    lens = [10, 40, 20, 30, 15, 35, 25, 5]
+    aligned = [prepare_micro_batches(_batch(lens, micro_batch_size=1))[1] for _ in range(4)]
+    staggered = [prepare_micro_batches(_batch(lens, micro_batch_size=1), stagger=(rank, 4))[1] for rank in range(4)]
+    assert staggered[0] == aligned[0] == [[1], [5], [3], [6], [2], [4], [0], [7]]
+    assert staggered[1] == aligned[0][2:] + aligned[0][:2]
+    assert staggered[3] == aligned[0][6:] + aligned[0][:6]
+
+    def step_sums(orders):
+        return [sum(lens[i] for order in orders for i in order[step]) for step in range(len(lens))]
+
+    assert max(step_sums(aligned)) == 160
+    assert max(step_sums(staggered)) == 100
+    assert sum(step_sums(staggered)) == sum(step_sums(aligned))
+
+
+def test_staggered_larger_micro_batches_turn_whole():
+    micro_batches, idx = prepare_micro_batches(_batch([5, 30, 10, 20, 25, 15], micro_batch_size=2), stagger=(1, 3))
+    assert idx == [[3, 5], [2, 0], [1, 4]]
+    assert _row_ids(micro_batches) == idx
+
+
+def test_staggered_outputs_return_in_batch_order():
+    data = _batch([5, 30, 10, 20], micro_batch_size=1)
+    micro_batches, idx = prepare_micro_batches(data, stagger=(3, 4))
+    assert idx == [[0], [1], [3], [2]]
+    outputs = [
+        {"model_output": {"lens": torch.nested.nested_tensor([mb["input_ids"].values().float()], layout=torch.jagged)}}
+        for mb in micro_batches
+    ]
+    restored = postprocess_batch_func(outputs, idx, data)["model_output"]["lens"]
+    assert [int(row[0]) for row in restored.unbind()] == [1, 2, 3, 4]
+
