@@ -17,6 +17,8 @@ text-only batch) must not be one of its groups, or the counters drift past the w
 micro-batch on. Real FSDP2 on one CPU rank; the streams and pinned memory of a GPU are stood in for."""
 
 import contextlib
+import os
+import threading
 
 import pytest
 import torch
@@ -237,3 +239,40 @@ def test_the_driver_gets_the_buffer_whole_and_its_error_is_raised(monkeypatch):
             call(buffer)
     address = buffer.data_ptr()
     assert calls == [("register", address, 30, 0), ("unregister", address)]
+
+
+def _mapped(address):
+    """Whether some mapping of this process holds ``address``."""
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            low, high = (int(part, 16) for part in line.split(None, 1)[0].split("-"))
+            if low <= address < high:
+                return True
+    return False
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/maps"), reason="reads the process's mappings")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.int64, torch.bool])
+def test_a_large_host_copy_leaves_with_its_mapping_when_another_thread_drops_it(dtype):
+    """The backward's thread frees a copy the forward's thread made. An allocator's block then stays resident until a
+    later forward allocates, and a rank holds its recent rows' copies at once; a mapping of its own goes back at once."""
+    columns = 3 * activation_offload.MAPPED_FROM // (7 * torch.empty(0, dtype=dtype).element_size()) + 1
+    source = (torch.arange(7 * columns) % 2).to(dtype).view(7, columns).t()
+    assert not source.is_contiguous()
+    device, copy = activation_offload.SynchronizedGroupOffloadHandler.offload(source, pin_memory=False)
+    assert device == source.device and copy.dtype == dtype and copy.shape == source.shape
+    assert torch.equal(copy, source)
+    address = copy.data_ptr()
+    assert _mapped(address)
+    held = [copy]
+    del copy
+    thread = threading.Thread(target=held.clear)
+    thread.start()
+    thread.join()
+    assert not _mapped(address)
+
+
+def test_a_small_or_empty_host_copy_stays_with_the_allocator():
+    for source in (torch.arange(12, dtype=torch.bfloat16).view(3, 4), torch.empty(0, 5)):
+        _, copy = activation_offload.SynchronizedGroupOffloadHandler.offload(source, pin_memory=False)
+        assert copy.dtype == source.dtype and copy.shape == source.shape and torch.equal(copy, source)

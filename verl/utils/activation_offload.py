@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import mmap
 import os
 from typing import Any, Optional
 
@@ -44,6 +45,21 @@ def _register_host(tensor):
 
 def _unregister_host(tensor):
     torch.cuda.check_error(torch.cuda.cudart().cudaHostUnregister(tensor.data_ptr()))
+
+
+#: a host copy of at least this many bytes gets a mapping of its own
+MAPPED_FROM = 1 << 20
+
+
+def _host_buffer(src_tensor):
+    """An uninitialised host tensor of the source's shape and type. A large one sits in its own anonymous mapping,
+    which goes back to the system when the tensor dies: the allocator's block, freed by the backward's thread, stays
+    resident until a later forward allocates, so a rank holds the copies of its recent rows at once."""
+    nbytes = src_tensor.numel() * src_tensor.element_size()
+    if nbytes < MAPPED_FROM or src_tensor.layout != torch.strided:
+        return torch.empty(src_tensor.size(), dtype=src_tensor.dtype, layout=src_tensor.layout, device="cpu")
+    buffer = mmap.mmap(-1, nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    return torch.frombuffer(buffer, dtype=torch.uint8).view(src_tensor.dtype).view(src_tensor.size())
 
 
 class FSDPParameterFilter:
@@ -182,12 +198,7 @@ class SynchronizedGroupOffloadHandler(OffloadHandler):
     def offload(src_tensor, pin_memory=True):
         """Offload."""
 
-        cpu_backup = torch.empty(
-            src_tensor.size(),
-            dtype=src_tensor.dtype,
-            layout=src_tensor.layout,
-            device="cpu",
-        )
+        cpu_backup = _host_buffer(src_tensor)
         # pinned in place: the pinned allocator rounds blocks to a power of two, pageable ones take GH200 device memory
         cpu_backup.host_registered = pin_memory and src_tensor.is_cuda
         if cpu_backup.host_registered:
