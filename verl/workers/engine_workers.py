@@ -61,10 +61,12 @@ from verl.workers.utils.losses import _sdpo_teacher_extractor, ppo_loss, sdpo_pp
 from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_padding
 from verl.workers.utils.sdpo import (
     TrustRegionTeacher,
+    attach_distilled_keep_positions,
     attach_response_keep_positions,
     has_non_empty_multi_modal_inputs,
     reconstruct_padded_teacher_from_nested,
     score_teacher_branches,
+    score_teacher_rows,
     truncate_rows_after_last_supervised_token,
 )
 
@@ -800,6 +802,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 whole = (adv != 0).any(-1).tolist()
             truncate_rows_after_last_supervised_token(data, whole_rows=whole)
             attach_response_keep_positions(data)
+            if self._chunked_distill_topk() is not None:
+                attach_distilled_keep_positions(data)
             kept_tokens = (_token_count(data["responses"]), response_tokens)
         # SDPO reads top-k and a logsumexp off the real logits, which the fused kernel
         # never materializes; span-only keeps this pass cheap anyway. Other loss modes
@@ -881,6 +885,15 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         if teacher_input_ids.is_nested and tu.get(data, "teacher_seq_meta", default=None) is not None:
             return score_teacher_branches(
                 self.ref.engine, data, student_topk_indices, output_keys, non_tensor_dict, default_keys, loss_function
+            )
+        if (
+            teacher_input_ids.is_nested
+            and student_topk_indices is not None
+            and self.ref.model_config.get("use_chunked_lm_head", False)
+            and getattr(self.ref.engine, "_inference_module", None) is None
+        ):
+            return score_teacher_rows(
+                self.ref.engine, data, student_topk_indices, non_tensor_dict, default_keys, loss_function
             )
         if teacher_input_ids.is_nested:
             (

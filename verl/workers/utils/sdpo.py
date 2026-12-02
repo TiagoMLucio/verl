@@ -13,7 +13,8 @@
 # limitations under the License.
 """Worker-side half of :mod:`verl.trainer.ppo.sdpo`: re-pad the nested teacher tensors, split
 spliced rows into their base and the branches off it, mark the span-only logits positions, scatter
-the teacher outputs back to the response grid, and mix the trust-region teacher."""
+the teacher outputs back to the response grid, score the rows without spliced meta row by row, and
+mix the trust-region teacher."""
 
 import math
 from types import SimpleNamespace
@@ -249,6 +250,31 @@ def attach_response_keep_positions(data) -> None:
         data["logits_keep_positions"] = response_keep_positions(
             data["input_ids"], data["responses"], turn_meta, outcome_mask if torch.is_tensor(outcome_mask) else None
         )
+
+
+def distilled_positions(data) -> list[torch.Tensor]:
+    """Per row without spliced meta, the response positions its distillation reads: the generated tokens of a row
+    its teacher was built for, none of any other."""
+    rows = zip(data["response_mask"].unbind(), data["self_distillation_mask"].unbind(), strict=True)
+    return [torch.nonzero(mask * used).flatten() for mask, used in rows]
+
+
+def attach_distilled_keep_positions(data) -> None:
+    """Mark the update pass of rows without spliced meta for the positions its loss reads."""
+    if data.get("teacher_seq_meta", None) is not None or data.get("self_distillation_mask", None) is None:
+        return
+    positions = distilled_positions(data)
+    outcome_mask = data.get("outcome_mask", None)
+    if torch.is_tensor(outcome_mask):
+        extra = [torch.nonzero(row).flatten() for row in outcome_mask.unbind()]
+        positions = [torch.unique(torch.cat(pair)) for pair in zip(positions, extra, strict=True)]
+    prefix_lens = (data["input_ids"].offsets().diff() - data["responses"].offsets().diff()).tolist()
+    # a row with nothing to keep holds one position, as _keep_positions gives span-less rows
+    rows = [
+        prefix + row - 1 if row.numel() else row.new_tensor([prefix - 1])
+        for prefix, row in zip(prefix_lens, positions, strict=True)
+    ]
+    data["logits_keep_positions"] = torch.nested.nested_tensor(rows, layout=torch.jagged)
 
 
 # Fields off the response grid that a student-row cut must leave whole: the prompt, the spliced
@@ -498,6 +524,101 @@ def score_teacher_branches(
         if has_anchor:
             result["anchor_topk_log_probs"] = to_response_grid("topk_logps", anchor=True)
     return result
+
+
+def score_teacher_rows(
+    engine, data, student_topk_indices, non_tensor_dict, default_keys, loss_function
+) -> dict[str, torch.Tensor]:
+    """Teacher targets of rows without spliced meta: each supervised row's own sequence (its teacher prompt, then
+    its whole response) read from its first token, in pieces through a cache once it is long, and scored on the
+    student's ids at the row's distilled positions, each piece at its own. Positions the distillation does not read
+    stay zero."""
+    seqs, responses = data["teacher_input_ids"].unbind(), data["responses"].unbind()
+    piece = LOWER_RIGHT_PIECE if lower_right_sdpa.available(engine.module) else CONTINUATION_PIECE
+    steps, refused = [], []
+    for i, positions in enumerate(distilled_positions(data)):
+        if positions.numel() == 0:
+            continue
+        offset = seqs[i].shape[0] - responses[i].shape[0]
+        if offset < 1 or not torch.equal(seqs[i][offset:], responses[i]):
+            refused.append(
+                f"teacher row {i} ({seqs[i].shape[0]} tokens) does not end with its response "
+                f"({responses[i].shape[0]} tokens)"
+            )
+            continue
+        # the position before a response token predicts it
+        keep = offset + positions - 1
+        pieces = continuation_pieces(0, seqs[i].shape[0], piece)
+        for lo, hi in pieces:
+            inside = (keep >= lo) & (keep < hi)
+            steps.append((i, lo, hi, len(pieces) > 1, keep[inside] - lo, positions[inside]))
+    n_calls, n_refused = len(steps), len(refused)
+    if torch.distributed.is_initialized():
+        # over sharded parameters every rank makes the same number of forwards; a refusal stops them all here
+        group = engine.get_data_parallel_group()
+        device = "cpu" if torch.distributed.get_backend(group) == "gloo" else get_device_name()
+        count = torch.tensor([n_calls, n_refused], device=device)
+        torch.distributed.all_reduce(count, op=torch.distributed.ReduceOp.MAX, group=group)
+        n_calls, n_refused = int(count[0]), int(count[1])
+    if n_refused:
+        reason = refused[0] if refused else "a teacher row on another rank does not end with its response"
+        raise ValueError(f"{reason}: its scored positions are counted back from that end")
+
+    mask_dtype = data["response_mask"].dtype
+
+    def forward(ids, position, cache, keep, keep_ids=None) -> dict:
+        """One teacher forward of ``ids`` at positions ``position`` on, continuing ``cache`` (None: from scratch),
+        its chunked head scoring ``keep_ids`` at the piece positions ``keep``; without ids it only extends the
+        cache, its one kept position read off the label alone."""
+        input_ids = ids.unsqueeze(0)
+        tensors = {
+            "input_ids": input_ids,
+            "attention_mask": torch.ones_like(input_ids),
+            "position_ids": torch.arange(position, position + ids.shape[0], device=ids.device).unsqueeze(0),
+            "prompts": input_ids[:, :1],
+            "responses": input_ids[:, 1:],
+            "response_mask": torch.ones_like(input_ids[:, 1:], dtype=mask_dtype),
+        }
+        teacher_td = left_right_2_no_padding(
+            tu.get_tensordict(tensor_dict=tensors, non_tensor_dict=dict(non_tensor_dict))
+        )
+        scored = keep_ids is not None
+        keys = default_keys if scored else {**default_keys, "distillation_use_topk": False}
+        tu.assign_non_tensor(teacher_td, **keys, micro_batch_size_per_gpu=1, rank_local=local)
+        teacher_td["logits_keep_positions"] = torch.nested.nested_tensor([keep], layout=torch.jagged)
+        if scored:
+            teacher_td["logits_keep_topk_indices"] = torch.nested.nested_tensor([keep_ids], layout=torch.jagged)
+        with engine.continuing(cache):
+            return engine.infer_batch(teacher_td, loss_function=loss_function if scored else None)["model_output"]
+
+    grid = (len(responses), max(response.shape[0] for response in responses))
+    grids = {
+        "log_probs": seqs[0].new_zeros(grid, dtype=torch.float32),
+        "topk_logps": seqs[0].new_zeros((*grid, student_topk_indices.shape[-1]), dtype=torch.float32),
+    }
+    config = getattr(engine.module, "config", None)
+    first = seqs[0].new_zeros(1)
+    with (
+        engine.eval_mode(disable_auto_offload=False),
+        fsdp2_gathered(engine.module) as local,
+        lower_right_sdpa.lower_right_sdpa(engine.module),
+    ):
+        for i, lo, hi, in_pieces, keep, positions in steps:
+            if lo == 0:
+                cache = TeacherCache(config=config) if in_pieces else None
+            if positions.numel() == 0:
+                forward(seqs[i][lo:hi], lo, cache, first)
+                continue
+            # a piece's last position predicts the next piece's first token: the realised tokens ride with the ids
+            labels = seqs[i][lo + keep + 1].unsqueeze(-1)
+            keep_ids = torch.cat([student_topk_indices[i, positions], labels], dim=-1)
+            logps = forward(seqs[i][lo:hi], lo, cache, keep, keep_ids)["topk_logps"].values()[keep].float()
+            grids["topk_logps"][i, positions] = logps[:, :-1]
+            grids["log_probs"][i, positions] = logps[:, -1]
+        if not local:
+            for _ in range(n_calls - len(steps)):
+                forward(seqs[0][:2], 0, None, first)
+    return {"teacher_log_probs": grids["log_probs"], "teacher_topk_log_probs": grids["topk_logps"]}
 
 
 def has_non_empty_multi_modal_inputs(data) -> bool:

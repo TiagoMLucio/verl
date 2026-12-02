@@ -33,6 +33,7 @@ import verl
 from verl.trainer import main_ppo_sync
 from verl.trainer.ppo import sdpo_health_metrics as health
 from verl.trainer.ppo.sdpo import RepromptTeacher, SDPOTeacher, TeacherInputs, make_teacher
+from verl.trainer.ppo.sdpo.reprompt import inserted_tokens
 from verl.utils.config import omega_conf_to_dataclass
 from verl.workers.config.actor import SelfDistillationConfig
 
@@ -64,6 +65,9 @@ class ToyTokenizer:
     def encode(self, text, add_special_tokens=False):
         return [ord(c) for c in text]
 
+    def __call__(self, text, add_special_tokens=False):
+        return {"input_ids": self.encode(text)}
+
     def decode(self, ids, skip_special_tokens=False):
         self.decode_calls += 1
         return "".join(chr(int(i)) for i in ids)
@@ -91,12 +95,19 @@ def ids(text):
 
 
 HEADER = "<assistant>"
-PROMPT = ids("<user>task</>" + HEADER)
 # turn 0, an observation, turn 1 (reasoning then a tool call)
 TURN0, OBS, TURN1 = "abc</>", "<user>obs</>" + HEADER, "def<tool_call>x</>"
 RESPONSE = ids(TURN0 + OBS + TURN1)
 SPANS = [[0, 0, len(TURN0)], [1, len(TURN0 + OBS), len(TURN0 + OBS + TURN1)]]
 SEGMENT_PROMPT = [{"role": "user", "content": "condensed"}, {"role": "assistant", "content": "so far"}]
+
+
+def student_prompt(raw_prompt, extra_fields):
+    """The prompt tokens the rollout rendered for a row: its segment's condensed history past the first segment,
+    else its opening messages, with its tool declarations."""
+    extra_fields = extra_fields or {}
+    messages = extra_fields.get("segment_prompt") if extra_fields.get("segment_index") else raw_prompt
+    return ids(ToyTokenizer.render(messages, add_generation_prompt=True, tools=extra_fields.get("tools_schemas")))
 
 
 def _inputs(extra_fields, uids, seq_scores, feedback, responses=None):
@@ -105,13 +116,12 @@ def _inputs(extra_fields, uids, seq_scores, feedback, responses=None):
     mask = [torch.ones(r.shape[0], dtype=torch.int64) for r in responses]
     for m in mask:
         m[1] = 0  # a tool-observation token the student never wrote
+    raw_prompts = [[{"role": "system", "content": "sys"}, {"role": "user", "content": f"task {i}"}] for i in range(n)]
     return TeacherInputs(
-        prompts=[PROMPT.clone() for _ in range(n)],
+        prompts=[student_prompt(raw, ef) for raw, ef in zip(raw_prompts, extra_fields, strict=True)],
         responses=responses,
         response_mask=mask,
-        raw_prompts=[
-            [{"role": "system", "content": "sys"}, {"role": "user", "content": f"task {i}"}] for i in range(n)
-        ],
+        raw_prompts=raw_prompts,
         uids=list(uids),
         seq_scores=list(seq_scores),
         feedback=list(feedback),
@@ -138,7 +148,7 @@ def test_reprompt_teacher_messages_masks_and_lazy_decode():
         ),
     )
     teacher = make_teacher(cfg, tok, max_prefix_len=4096, apply_chat_template_kwargs={})
-    assert isinstance(teacher, RepromptTeacher) and not teacher.needs_prompts
+    assert isinstance(teacher, RepromptTeacher) and teacher.needs_prompts
     assert teacher.success_reward_threshold == cfg.success_reward_threshold
     assert (teacher.max_reprompt_len, teacher.reprompt_truncation) == (512, "left")
     # uid a: row 0 failed with feedback, row 1 solved (its solution serves row 0, not itself);
@@ -146,13 +156,14 @@ def test_reprompt_teacher_messages_masks_and_lazy_decode():
     extra = [{}, {}, {}, {"segment_index": 1, "segment_prompt": SEGMENT_PROMPT}]
     responses = [RESPONSE.clone(), ids("<think>t</think>sol"), RESPONSE.clone(), RESPONSE.clone()]
     inputs = _inputs(extra, ["a", "a", "b", "b"], [0.0, 1.0, 0.0, 0.0], ["fb0", None, None, "fb3"], responses)
+    # the solved row is a single-turn response: every token generated
+    inputs.response_mask[1][:] = 1
 
     out = teacher.build(inputs)
 
     assert tok.decode_calls == 1, "only the response used as a solution is decoded"
     assert (tok.padding_side, tok.truncation_side) == ("right", "right"), "tokenizer sides are restored"
     assert set(out.fields) == {"teacher_input_ids", "self_distillation_mask", "loss_mask"}
-    assert out.metrics == {}
 
     solution = teacher.solution_template.format(successful_previous_attempt="sol")
     feedback0 = teacher.feedback_template.format(feedback_raw="fb0")
@@ -173,6 +184,19 @@ def test_reprompt_teacher_messages_masks_and_lazy_decode():
         assert torch.equal(out.fields["teacher_input_ids"][i], torch.cat([prompt, responses[i]]))
         used = int(out.fields["self_distillation_mask"][i])
         assert torch.equal(out.fields["loss_mask"][i], inputs.response_mask[i] * used)
+    # both supervised reprompts are their student's prompt with text inserted before the generation header:
+    # inside the task's user message, and for the segment as the user turn the build appends to its history
+    inserted = [len(reprompt0) - len("task 0"), len(ToyTokenizer.render(expected[3][-1:], add_generation_prompt=False))]
+    assert out.metrics == {
+        "self_distillation/success_group_fraction": 0.5,
+        "self_distillation/success_sample_fraction": 0.25,
+        "self_distillation/feedback_available_fraction": 0.25,
+        "self_distillation/feedback_used_fraction": 0.25,
+        "self_distillation/solution_too_long_rows": 0.0,
+        "self_distillation/reprompt_not_insertion_rows": 0.0,
+        "self_distillation/reprompt_inserted_tokens": sum(inserted) / 2,
+        "self_distillation/reprompt_capped_rows": 0.0,
+    }
 
 
 TOOLS_A = [{"type": "function", "function": {"name": "bash"}}]
@@ -221,8 +245,156 @@ def test_writer_hint_source_is_the_prompt_context_without_sibling_solutions():
     assert tok.last_batch[2:] == [inputs.raw_prompts[2], inputs.raw_prompts[3]]
     for i, used in enumerate([1, 1, 0, 0]):
         assert torch.equal(out.fields["loss_mask"][i], inputs.response_mask[i] * used)
-    metrics = teacher.trajectory_metrics(out, inputs, [], [])
-    assert metrics["self_distillation/feedback_used_fraction"] == pytest.approx(1 / 3)
+    assert out.metrics["self_distillation/feedback_used_fraction"] == pytest.approx(1 / 3)
+
+
+# a solved attempt of two turns whose thinking the generation header opened, then its later segment
+SOLVED0 = ("plan</think>CALL1</>", "<user>out1</>" + HEADER, "more</think>CALL2</>")
+SOLVED1 = "last</think>CALL3</>"
+
+
+def _solved_rows():
+    """The two rows of a solved, condensed trajectory (its later segment first, where the reward sits) and
+    their masks: the environment's tokens between the turns are not generated."""
+    mask0 = torch.cat([torch.full((len(part),), int(i != 1), dtype=torch.int64) for i, part in enumerate(SOLVED0)])
+    return [ids(SOLVED1), ids("".join(SOLVED0))], [torch.ones(len(SOLVED1), dtype=torch.int64), mask0]
+
+
+def _sibling_inputs(feedback=("fb", None, None)):
+    """Row 0 a failed attempt, rows 1 and 2 the later and the first segment of a solved sibling."""
+    solved, masks = _solved_rows()
+    extra = [{}, {"segment_index": 1, "segment_prompt": SEGMENT_PROMPT}, {}]
+    inputs = _inputs(extra, ["a"] * 3, [0.0, 1.0, 0.0], list(feedback), [RESPONSE.clone(), *solved])
+    inputs.response_mask[1:] = masks
+    inputs.traj_of_row = ["failed", "solved", "solved"]
+    return inputs
+
+
+def _user_text(tok, row):
+    return tok.last_batch[row][-1]["content"]
+
+
+def test_a_solution_is_what_the_sibling_generated_in_every_segment_without_its_thinking():
+    tok = ToyTokenizer()
+    teacher = RepromptTeacher(tok, success_reward_threshold=1.0)
+    out = teacher.build(_sibling_inputs())
+    solution = teacher.solution_template.format(successful_previous_attempt="CALL1</>\nCALL2</>\nCALL3</>")
+    assert _user_text(tok, 0) == teacher.reprompt_template.format(prompt="task 0", solution=solution, feedback="")
+    # the paper's rule reprompts the solved trajectory's first segment too, never with its own solution
+    assert out.fields["self_distillation_mask"].tolist() == [1.0, 0.0, 0.0]
+
+    kept = RepromptTeacher(tok, success_reward_threshold=1.0, remove_thinking_from_demonstration=False)
+    kept.build(_sibling_inputs())
+    assert "plan</think>CALL1</>\nmore</think>CALL2</>\nlast</think>CALL3</>" in _user_text(tok, 0)
+    assert "out1" not in _user_text(tok, 0)
+
+
+def test_the_shortest_sibling_is_the_solution_and_one_that_overflows_gives_way_to_the_feedback():
+    tok = ToyTokenizer()
+    responses = [RESPONSE.clone(), ids("a long solution"), ids("short")]
+    inputs = _inputs([{}, {}, {}], ["a"] * 3, [0.0, 1.0, 1.0], ["fb", None, None], responses)
+    for mask in inputs.response_mask:
+        mask[:] = 1
+    first = RepromptTeacher(tok, success_reward_threshold=1.0)
+    first.build(inputs)
+    assert "a long solution" in _user_text(tok, 0)
+
+    shortest = RepromptTeacher(tok, success_reward_threshold=1.0, solution_choice="shortest")
+    out = shortest.build(inputs)
+    assert "short" in _user_text(tok, 0) and "a long solution" not in _user_text(tok, 0)
+    assert "fb" not in _user_text(tok, 0), "the feedback only stands in for a missing solution"
+    assert out.metrics["self_distillation/solution_too_long_rows"] == 0.0
+    whole = out.fields["teacher_input_ids"][0].shape[0] - RESPONSE.shape[0]
+
+    tight = RepromptTeacher(tok, success_reward_threshold=1.0, solution_choice="shortest", max_reprompt_len=whole)
+    out = tight.build(inputs)
+    fb = tight.feedback_template.format(feedback_raw="fb")
+    assert tok.last_batch == [
+        [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": tight.reprompt_template.format(prompt="task 0", solution="", feedback=fb)},
+        ],
+        inputs.raw_prompts[1],
+        inputs.raw_prompts[2],
+    ], "rebuilt without the solution: the failed row from its feedback, the solved ones as their own prompt"
+    assert out.metrics["self_distillation/solution_too_long_rows"] == 3.0
+    assert out.metrics["self_distillation/success_sample_fraction"] == 0.0
+    assert out.fields["self_distillation_mask"].tolist() == [1.0, 0.0, 0.0]
+    with pytest.raises(ValueError, match="solution_choice"):
+        RepromptTeacher(tok, success_reward_threshold=1.0, solution_choice="best")
+
+
+def test_a_solved_sibling_with_no_generated_token_is_never_the_solution():
+    """A resolved attempt the loop masked whole (an engine exit) scores a success and has no text: it would be the
+    shortest solution, an empty one."""
+    tok = ToyTokenizer()
+    responses = [RESPONSE.clone(), ids("masked attempt"), ids("the real one")]
+    inputs = _inputs([{}, {}, {}], ["a"] * 3, [0.0, 1.0, 1.0], ["fb", None, None], responses)
+    for mask in inputs.response_mask:
+        mask[:] = 1
+    inputs.response_mask[1][:] = 0
+    for choice in ("first", "shortest"):
+        RepromptTeacher(tok, success_reward_threshold=1.0, solution_choice=choice).build(inputs)
+        assert "the real one" in _user_text(tok, 0) and "masked attempt" not in _user_text(tok, 0), choice
+
+    inputs.seq_scores[2] = 0.0
+    teacher = RepromptTeacher(tok, success_reward_threshold=1.0, solution_choice="shortest")
+    out = teacher.build(inputs)
+    fb = teacher.feedback_template.format(feedback_raw="fb")
+    assert _user_text(tok, 0) == teacher.reprompt_template.format(prompt="task 0", solution="", feedback=fb)
+    assert out.metrics["self_distillation/success_sample_fraction"] == 0.0
+
+
+def test_a_turn_that_never_closes_its_thinking_is_left_out_of_the_solution():
+    """A turn cut at its token cap inside the thinking the header opened holds no call, only thinking."""
+    tok = ToyTokenizer()
+    parts = ("plan</think>CALL1</>", "<user>out1</>" + HEADER, "thinking cut at the cap", "<user>err</>" + HEADER,
+             "more</think>CALL2</>")
+    solved = ids("".join(parts))
+    inputs = _inputs([{}, {}], ["a"] * 2, [0.0, 1.0], ["fb", None], [RESPONSE.clone(), solved])
+    inputs.response_mask[1] = torch.cat(
+        [torch.full((len(part),), int(i % 2 == 0), dtype=torch.int64) for i, part in enumerate(parts)]
+    )
+    teacher = RepromptTeacher(tok, success_reward_threshold=1.0)
+    teacher.build(inputs)
+    solution = teacher.solution_template.format(successful_previous_attempt="CALL1</>\nCALL2</>")
+    assert _user_text(tok, 0) == teacher.reprompt_template.format(prompt="task 0", solution=solution, feedback="")
+
+    # with no thinking opened for it, a response without a close is the answer itself
+    plain = _inputs([{}, {}], ["a"] * 2, [0.0, 1.0], ["fb", None], [RESPONSE.clone(), ids("the answer")])
+    plain.response_mask[1][:] = 1
+    teacher.build(plain)
+    assert "the answer" in _user_text(tok, 0)
+
+
+def test_without_reprompt_successes_only_a_failed_trajectorys_rows_are_supervised():
+    tok = ToyTokenizer()
+    # two solved siblings, one of them condensed: by the paper's rule each is reprompted with the other
+    solved, masks = _solved_rows()
+    extra = [{}, {"segment_index": 1, "segment_prompt": SEGMENT_PROMPT}, {}, {}]
+    responses = [RESPONSE.clone(), *solved, ids("sol")]
+    inputs = _inputs(extra, ["a"] * 4, [0.0, 1.0, 0.0, 1.0], ["fb", "ok", None, "ok"], responses)
+    inputs.response_mask[1:3] = masks
+    inputs.traj_of_row = ["failed", "solved", "solved", "other"]
+    paper = RepromptTeacher(tok, success_reward_threshold=1.0).build(inputs)
+    assert paper.fields["self_distillation_mask"].tolist() == [1.0, 1.0, 1.0, 1.0]
+
+    out = RepromptTeacher(tok, success_reward_threshold=1.0, reprompt_successes=False).build(inputs)
+    assert out.fields["self_distillation_mask"].tolist() == [1.0, 0.0, 0.0, 0.0]
+    assert tok.last_batch[1:] == [SEGMENT_PROMPT, inputs.raw_prompts[2], inputs.raw_prompts[3]]
+    assert out.metrics["self_distillation/success_sample_fraction"] == pytest.approx(1 / 3)
+    assert out.metrics["self_distillation/feedback_available_fraction"] == pytest.approx(1 / 3)
+
+
+def test_a_condensed_failures_feedback_reaches_each_of_its_segments():
+    tok = ToyTokenizer()
+    extra = [{}, {"segment_index": 1, "segment_prompt": SEGMENT_PROMPT}]
+    inputs = _inputs(extra, ["a", "a"], [0.0, 0.0], [None, "fb"])
+    inputs.traj_of_row = ["t", "t"]
+    teacher = RepromptTeacher(tok, success_reward_threshold=1.0)
+    out = teacher.build(inputs)
+    assert out.fields["self_distillation_mask"].tolist() == [1.0, 1.0]
+    assert teacher.feedback_template.format(feedback_raw="fb") in _user_text(tok, 0)
 
 
 def test_feedback_source_is_validated_and_defaults_to_the_reward():
@@ -239,6 +411,75 @@ def test_reprompt_truncation_side_scoped_to_the_reprompt():
     prompt = ids(ToyTokenizer.render(inputs.raw_prompts[0], add_generation_prompt=True))
     assert torch.equal(out.fields["teacher_input_ids"][0][:8], prompt[-8:]), "left-truncated to max_reprompt_len"
     assert tok.truncation_side == "right"
+
+
+def test_inserted_tokens():
+    prompt = torch.tensor([1, 2, 3, 4, 5])
+    assert inserted_tokens(prompt, torch.tensor([1, 2, 3, 9, 9, 4, 5])) == (3, 2)
+    assert inserted_tokens(prompt, torch.tensor([9, 1, 2, 3, 4, 5])) == (0, 1)
+    assert inserted_tokens(prompt, torch.tensor([1, 2, 3, 4, 5, 9])) == (5, 1)
+    assert inserted_tokens(prompt, prompt) == (5, 0), "nothing inserted is an insertion of none"
+    assert inserted_tokens(prompt, torch.tensor([1, 2, 3, 3, 3, 4, 5])) == (3, 2), "the junction repeats a token"
+    assert inserted_tokens(prompt, torch.tensor([1, 2, 3, 9, 9, 5])) is None, "a prompt token replaced"
+    assert inserted_tokens(prompt, torch.tensor([1, 2, 3, 4, 9, 9])) is None, "a cut end"
+    assert inserted_tokens(prompt, torch.tensor([1, 2, 3])) is None, "shorter than the prompt"
+    assert inserted_tokens(prompt, torch.tensor([1, 2, 8, 9, 3, 4, 6])) is None
+
+
+def _insertion(metrics):
+    return {key: value for key, value in metrics.items() if "/reprompt_" in key}
+
+
+def test_reprompt_metrics_count_the_rows_that_are_not_an_insertion():
+    """The reprompt is scored as rendered whatever it is; what the build reports is how many supervised rows'
+    reprompts are not their student's prompt with tokens inserted at one place, and how many reached the cap."""
+    tok = ToyTokenizer()
+    extra = [{}, {"tools_schemas": TOOLS_A}, {}, {}]
+    inputs = _inputs(extra, ["a", "b", "c", "d"], [0.0] * 4, ["fb", "fb", "fb", None])
+    # row 1's student saw other tool declarations than the row reports, row 2's another task than the row holds;
+    # row 3's prompt is off too, but it has nothing to learn from and is not counted
+    inputs.prompts[1] = student_prompt(inputs.raw_prompts[1], {"tools_schemas": TOOLS_B})
+    inputs.prompts[2] = student_prompt(inputs.raw_prompts[0], {})
+    inputs.prompts[3] = student_prompt(inputs.raw_prompts[0], {})
+    teacher = RepromptTeacher(tok, success_reward_threshold=1.0)
+    section = teacher.feedback_template.format(feedback_raw="fb")
+    inserted = len(teacher.reprompt_template.format(prompt="", solution="", feedback=section))
+    assert _insertion(teacher.build(inputs).metrics) == {
+        "self_distillation/reprompt_not_insertion_rows": 2.0,
+        "self_distillation/reprompt_inserted_tokens": float(inserted),
+        "self_distillation/reprompt_capped_rows": 0.0,
+    }
+
+    # cut at the cap, a reprompt loses its generation header: no insertion, and counted as capped
+    inputs = _inputs([{}] * 4, ["a", "b", "c", "d"], [0.0] * 4, ["fb", "fb", "fb", None])
+    capped = RepromptTeacher(tok, success_reward_threshold=1.0, max_reprompt_len=48)
+    out = capped.build(inputs)
+    assert [row.shape[0] - RESPONSE.shape[0] for row in out.fields["teacher_input_ids"].unbind()] == [48, 48, 48, 40]
+    assert _insertion(out.metrics) == {
+        "self_distillation/reprompt_not_insertion_rows": 3.0,
+        "self_distillation/reprompt_inserted_tokens": 0.0,
+        "self_distillation/reprompt_capped_rows": 3.0,
+    }
+
+    inputs.prompts = None
+    assert _insertion(capped.build(inputs).metrics) == {}, "nothing to compare with"
+
+
+def test_the_reprompt_renders_the_dataset_messages_whatever_the_loop_reports():
+    """A loop that composes its own opening reports it in ``extra_fields``; the reprompt is still built from the
+    dataset's messages, and a row whose student opened with other messages is counted as not an insertion."""
+    tok = ToyTokenizer()
+    composed = [{"role": "system", "content": "composed sys"}, {"role": "user", "content": "composed task"}]
+    inputs = _inputs([{"raw_prompt": composed}, {}], ["a", "b"], [0.0] * 2, ["fb"] * 2)
+    inputs.prompts[0] = student_prompt(composed, {})
+    teacher = RepromptTeacher(tok, success_reward_threshold=1.0)
+    out = teacher.build(inputs)
+    section = teacher.feedback_template.format(feedback_raw="fb")
+    reprompts = [teacher.reprompt_template.format(prompt=f"task {i}", solution="", feedback=section) for i in range(2)]
+    assert tok.last_batch == [
+        [{"role": "system", "content": "sys"}, {"role": "user", "content": reprompt}] for reprompt in reprompts
+    ]
+    assert out.metrics["self_distillation/reprompt_not_insertion_rows"] == 1.0
 
 
 def _qwen35_tokenizer():
@@ -275,6 +516,95 @@ def test_reprompt_header_follows_chat_template_kwargs():
         prompt = teacher.build(inputs).fields["teacher_input_ids"][0][:-3]
         assert prompt[-len(header) :].tolist() == header, kwargs
         assert tok.decode(prompt).endswith(tok.decode(header))
+
+
+QWEN_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "run a command",
+            "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
+        },
+    }
+]
+
+
+def _student_prompt_ids(tok, messages, kwargs):
+    """The student's prompt tokens, rendered as the rollout renders them."""
+    rendered = tok.apply_chat_template(messages, add_generation_prompt=True, tokenize=True, tools=QWEN_TOOLS, **kwargs)
+    return torch.tensor(rendered["input_ids"] if hasattr(rendered, "keys") else rendered, dtype=torch.int64)
+
+
+def _qwen35_inputs(tok, messages, kwargs, hint, extra=None):
+    extra_fields = {"tools_schemas": QWEN_TOOLS, "turn_hints": [[0, hint]], **(extra or {})}
+    return TeacherInputs(
+        prompts=[_student_prompt_ids(tok, extra_fields.get("segment_prompt") or messages, kwargs)],
+        responses=[torch.tensor([9, 9, 9])],
+        response_mask=[torch.ones(3, dtype=torch.int64)],
+        raw_prompts=[messages],
+        uids=["a"],
+        seq_scores=[0.0],
+        feedback=[None],
+        extra_fields=[extra_fields],
+        traj_of_row=["t0"],
+    )
+
+
+@pytest.mark.parametrize("kwargs", [{"enable_thinking": True}, {"enable_thinking": False}], ids=["thinking", "none"])
+def test_the_reprompt_is_the_students_prompt_with_an_insertion_qwen35(kwargs):
+    """With the tokenizer of record the rendered reprompt is, token for token, the student's prompt with the
+    text's tokens inserted at the end of the last user message: no token of the prompt is merged at the junction,
+    whatever the task ends with."""
+    tok = _qwen35_tokenizer()
+    hint = "The cache key ignores the dtype; fix `_key` in cache.py."
+    teacher = RepromptTeacher(
+        tok, success_reward_threshold=1.0, chat_template_kwargs=kwargs, feedback_source="writer_hint"
+    )
+    text = teacher.reprompt_template.format(
+        prompt="", solution="", feedback=teacher.feedback_template.format(feedback_raw=hint)
+    )
+    for ending in ("It fails.", "```python\nfoo(1)\n```", "KeyError: 'x'", "see the 2nd one", "why?\n\n", "日本語"):
+        messages = [
+            {"role": "system", "content": "You are a coding agent."},
+            {"role": "user", "content": f"<issue>\nBug in foo()\n</issue>\n\n{ending}"},
+        ]
+        inputs = _qwen35_inputs(tok, messages, kwargs, hint)
+        out = teacher.build(inputs)
+        assert out.metrics["self_distillation/reprompt_not_insertion_rows"] == 0.0, ending
+        reprompt = out.fields["teacher_input_ids"][0][:-3]
+        at, count = inserted_tokens(inputs.prompts[0], reprompt)
+        assert out.metrics["self_distillation/reprompt_inserted_tokens"] == count
+        # the template trims each message, so the task's trailing whitespace reads as part of the insertion
+        inserted = tok.decode(reprompt[at : at + count])
+        assert inserted.strip() == text.strip() and hint in inserted, ending
+        assert tok.decode(inputs.prompts[0][:at]).endswith(ending.rstrip()), ending
+        assert "<|im_start|>assistant" in tok.decode(inputs.prompts[0][at:]), "the generation header follows"
+
+
+@pytest.mark.parametrize("kwargs", [{"enable_thinking": True}, {"enable_thinking": False}], ids=["thinking", "none"])
+def test_a_later_segments_reprompt_is_not_an_insertion_qwen35(kwargs):
+    """A condensation segment past the first gets the text as a user turn after its history. Under the Qwen3.5
+    template that turn becomes the last query, and the assistant turns before it are rendered without their
+    reasoning: the teacher's prompt is then not the student's with an insertion, which the metric counts."""
+    tok = _qwen35_tokenizer()
+    call = [{"type": "function", "function": {"name": "bash", "arguments": {"command": "ls"}}}]
+    history = [
+        {"role": "system", "content": "You are a coding agent."},
+        {"role": "user", "content": "Fix the bug."},
+        {"role": "assistant", "content": "", "reasoning_content": "I should list the files.", "tool_calls": call},
+        {"role": "tool", "content": "a.py"},
+    ]
+    teacher = RepromptTeacher(
+        tok, success_reward_threshold=1.0, chat_template_kwargs=kwargs, feedback_source="writer_hint"
+    )
+    segment = {"segment_index": 1, "segment_prompt": history}
+    inputs = _qwen35_inputs(tok, history[:2], kwargs, "The bug is in f.", segment)
+    out = teacher.build(inputs)
+    assert out.metrics["self_distillation/reprompt_not_insertion_rows"] == 1.0
+    reprompt = tok.decode(out.fields["teacher_input_ids"][0][:-3])
+    assert "I should list the files." in tok.decode(inputs.prompts[0]) and "I should list the files." not in reprompt
+    assert "The bug is in f." in reprompt
 
 
 def test_teacher_options_are_validated_at_construction():
@@ -389,6 +719,7 @@ def test_trainer_reprompt_batch_fields_and_metrics(monkeypatch):
         rm_scores.append(score)
     extra_fields = [None if ef is None else dict(ef, reward_extra_info={"feedback": fb}) for _, _, _, fb, ef in rows]
     data = {
+        "prompts": torch.nested.nested_tensor(inputs.prompts, layout=torch.jagged),
         "responses": torch.nested.nested_tensor(inputs.responses, layout=torch.jagged),
         "response_mask": torch.nested.nested_tensor(inputs.response_mask, layout=torch.jagged),
         "rm_scores": torch.nested.nested_tensor(rm_scores, layout=torch.jagged),
@@ -419,8 +750,9 @@ def test_trainer_reprompt_batch_fields_and_metrics(monkeypatch):
     metrics = {}
     trainer._maybe_build_self_distillation_batch(SimpleNamespace(keys=keys, partition_id="train"), metrics)
 
-    assert tok.decode_calls == 1, "only the solved sibling is decoded"
-    assert stub.select_fields == ["responses", "rm_scores", "raw_prompt", "uid", "extra_fields", "response_mask"]
+    assert tok.decode_calls == 2, "only the solved sibling is decoded, run by run"
+    selected = ["responses", "rm_scores", "raw_prompt", "uid", "extra_fields", "response_mask", "prompts"]
+    assert stub.select_fields == selected
     put_keys, fields = stub.put
     assert put_keys == keys
     assert set(fields.keys()) == {
@@ -429,7 +761,9 @@ def test_trainer_reprompt_batch_fields_and_metrics(monkeypatch):
     # row 0 learns from its sibling's solution (feedback dropped: only_without_solution),
     # row 3 from its feedback; the solved sibling and the blank-feedback row are unsupervised
     teacher = trainer.sdpo_teacher
-    solution = teacher.solution_template.format(successful_previous_attempt=TURN0 + OBS + TURN1)
+    # the toy rows' second token stands for what the environment returned: the solution leaves it out
+    generated_runs = TURN0[:1] + "\n" + (TURN0 + OBS + TURN1)[2:]
+    solution = teacher.solution_template.format(successful_previous_attempt=generated_runs)
     reprompt0 = teacher.reprompt_template.format(prompt="task 0", solution=solution, feedback="")
     feedback3 = teacher.feedback_template.format(feedback_raw="fb3")
     reprompt3 = teacher.reprompt_template.format(prompt="task 3", solution="", feedback=feedback3)
@@ -456,11 +790,15 @@ def test_trainer_reprompt_batch_fields_and_metrics(monkeypatch):
         "self_distillation/unsupervised_row_tokens": 2.0 * tokens,
         "self_distillation/supervised_row_tokens": 2.0 * tokens,
         "self_distillation/reprompt_sample_fraction": 2 / 4,
+        "self_distillation/reprompt_not_insertion_rows": 0.0,
+        "self_distillation/reprompt_inserted_tokens": (len(reprompt0) + len(reprompt3)) / 2 - len("task 0"),
+        "self_distillation/reprompt_capped_rows": 0.0,
         "rollout/generated_tokens": generated,
         "rollout/generated_tokens_per_trace": generated / 4,
         # u1 has a success; it serves its sibling but not itself
         "self_distillation/success_group_fraction": 1 / 2,
         "self_distillation/success_sample_fraction": 1 / 4,
+        "self_distillation/solution_too_long_rows": 0.0,
         "self_distillation/feedback_available_fraction": 2 / 4,
         "self_distillation/feedback_used_fraction": 1 / 4,
         "rollout/condensed_trace_fraction": 0.0,
@@ -542,6 +880,7 @@ def _traj_mean_trainer(monkeypatch, ppo_mini_batch_size=4, ppo_epochs=1, success
         score[-1] = r[2]
         rm_scores.append(score)
     data = {
+        "prompts": torch.nested.nested_tensor(inputs.prompts, layout=torch.jagged),
         "responses": torch.nested.nested_tensor(inputs.responses, layout=torch.jagged),
         "response_mask": torch.nested.nested_tensor(inputs.response_mask, layout=torch.jagged),
         "rm_scores": torch.nested.nested_tensor(rm_scores, layout=torch.jagged),

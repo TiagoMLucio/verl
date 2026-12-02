@@ -39,6 +39,13 @@ environment_feedback_only_without_solution: true
 # solutions) | writer_hint (the note writer's hint for the trajectory, no sibling solution)
 feedback_source: reward
 
+# Which successful sibling is the solution: first (the first in the batch, the paper's) | shortest (the one
+# with the fewest tokens; a reprompt it would overflow is built without a solution)
+solution_choice: first
+
+# Reprompt the rows of successful trajectories too (the paper's); false distils failed trajectories only
+reprompt_successes: true
+
 # Rollout-side apply_chat_template kwargs for rendering the reprompt (e.g. {enable_thinking: false}
 # for Qwen3.5), so its generation header matches the one the response was sampled after; empty
 # falls back to data.apply_chat_template_kwargs

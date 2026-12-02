@@ -31,6 +31,10 @@ __all__ = [
     "build_reprompt_messages",
     "collect_feedback",
     "extract_prompt_text",
+    "feedback_of_trajectories",
+    "generated_text",
+    "inserted_tokens",
+    "insertion_metrics",
     "prompt_feedback_used",
     "remove_thinking_trace",
     "segment_prompt_of",
@@ -82,6 +86,15 @@ def writer_hint_of_rows(extra_fields: list[dict], traj_of_row: list) -> list[Opt
     return [hint_of_traj.get(traj) for traj in traj_of_row]
 
 
+def feedback_of_trajectories(feedback: list[Optional[str]], traj_of_row: list) -> list[Optional[str]]:
+    """Each row's feedback as its trajectory's: the reward reports on a condensed trajectory's last segment."""
+    of_traj: dict[Any, str] = {}
+    for traj, text in zip(traj_of_row, feedback, strict=True):
+        if text is not None:
+            of_traj.setdefault(traj, text)
+    return [of_traj.get(traj) for traj in traj_of_row]
+
+
 def collect_feedback(feedback: Any, batch_size: int) -> list[Any]:
     """The reward's per-row environment feedback, kept only where it is non-empty text."""
     feedback_list: list[Any] = [None] * batch_size
@@ -109,6 +122,27 @@ def remove_thinking_trace(text: str) -> str:
     return re.sub(r"<think>.*?</think>\s*", "", text, flags=re.DOTALL)
 
 
+def generated_text(tokenizer, response: torch.Tensor, mask: torch.Tensor, remove_thinking: bool) -> str:
+    """A row's generated text: each run of generated tokens (``mask``) decoded without special tokens and joined
+    by newlines, so a multi-turn response leaves out what the environment returned between its turns. With
+    ``remove_thinking`` a run also loses its thinking: its ``<think>`` sections, the text up to a close with no
+    opening (the generation prompt holds that tag) and, in a row with such a close, a run that never closes its
+    thinking; a run left empty is dropped. A single-turn response is one run."""
+    kept = torch.nonzero(mask).flatten()
+    breaks = (torch.nonzero(kept[1:] != kept[:-1] + 1).flatten() + 1).tolist()
+    texts = [tokenizer.decode(response[run], skip_special_tokens=True) for run in torch.tensor_split(kept, breaks)]
+    if not remove_thinking:
+        return "\n".join(texts)
+    texts = [remove_thinking_trace(text) for text in texts]
+    opens_inside = any("</think>" in text for text in texts)
+    texts = [
+        re.sub(r"\A.*?</think>\s*", "", text, count=1, flags=re.DOTALL) if "</think>" in text else text
+        for text in texts
+        if "</think>" in text or not opens_inside
+    ]
+    return "\n".join(text for text in texts if text.strip())
+
+
 def select_solution_row(
     idx: int,
     success_by_uid: dict[Any, list[int]],
@@ -133,21 +167,16 @@ def supervision_source_metrics(
     uids: list[Any],
     seq_scores: list[float],
     feedback: list[Optional[str]],
+    has_solution: list[bool],
     extra_fields: list[dict],
     traj_of_row: list,
     options,
 ) -> dict:
-    """How many trajectories had a sibling solution or feedback to learn from, selected the
-    way ``options`` says. Counted on the first-segment rows so a condensed trajectory counts
-    once."""
+    """How many trajectories had a sibling solution (``has_solution``, per row) or feedback to learn
+    from. Counted on the first-segment rows so a condensed trajectory counts once."""
     first_seg = [i for i, ef in enumerate(extra_fields) if int(ef.get("segment_index", 0) or 0) == 0]
     n_traces = len(set(traj_of_row))
     success_by_uid = success_rows_by_uid(uids, seq_scores, options.success_reward_threshold)
-    has_solution = [
-        options.feedback_source == "reward"
-        and select_solution_row(i, success_by_uid, uids, options.dont_reprompt_on_self_success) is not None
-        for i in range(len(uids))
-    ]
     unique_uids = set(uids)
     return {
         "self_distillation/success_group_fraction": (
@@ -203,6 +232,33 @@ def build_reprompt_messages(ctx: RepromptContext, solution: Optional[str], optio
         reprompt_text = ctx.prompt_text
 
     return system_messages + [{"role": "user", "content": reprompt_text}]
+
+
+def inserted_tokens(prompt: torch.Tensor, reprompt: torch.Tensor) -> Optional[tuple[int, int]]:
+    """Where ``reprompt`` is ``prompt`` with tokens inserted at one place, as (position, count); None when it
+    is not."""
+    p, q = prompt.shape[0], reprompt.shape[0]
+    if q < p:
+        return None
+    same = prompt == reprompt[:p]
+    at = p if bool(same.all()) else int(torch.nonzero(~same)[0])
+    return (at, q - p) if torch.equal(prompt[at:], reprompt[q - (p - at) :]) else None
+
+
+def insertion_metrics(
+    prompts: list[torch.Tensor], reprompts: list[torch.Tensor], used: list[bool], max_reprompt_len: int
+) -> dict:
+    """Over the supervised rows: how many reprompts are not the student's prompt with tokens inserted at one
+    place (another prompt, a junction the tokenizer merged, a cut rendering), the mean number of tokens inserted
+    in the others, and how many reached ``max_reprompt_len``."""
+    found = [inserted_tokens(p, q) for p, q, row_used in zip(prompts, reprompts, used, strict=True) if row_used]
+    counts = [insertion[1] for insertion in found if insertion is not None]
+    capped = [q.shape[0] >= max_reprompt_len for q, row_used in zip(reprompts, used, strict=True) if row_used]
+    return {
+        "self_distillation/reprompt_not_insertion_rows": float(len(found) - len(counts)),
+        "self_distillation/reprompt_inserted_tokens": sum(counts) / max(len(counts), 1),
+        "self_distillation/reprompt_capped_rows": float(sum(capped)),
+    }
 
 
 def tokenize_reprompt_batch(

@@ -1359,13 +1359,30 @@ class FSDPEngineWithLMHead(FSDPEngine):
             model_inputs["use_fused_kernels"] = use_fused_kernels
         distill_topk = tu.get_non_tensor_data(data=micro_batch, key="chunked_distill_topk", default=None)
         if distill_topk is not None:
-            if "keep_union" in output_args:
-                raise NotImplementedError(
-                    "the chunked head returns reductions instead of logits, and the padded "
-                    "span-only branch has no logits to gather each row's span out of; "
-                    "span-only already bounds the head on this path, so leave "
-                    "use_chunked_lm_head off when logits_keep_positions is set"
-                )
+            if micro_batch.get("teacher_seq_meta", None) is not None:
+                if "keep_union" in output_args:
+                    raise NotImplementedError(
+                        "the chunked head returns reductions instead of logits, and the padded "
+                        "span-only branch has no logits to gather each row's span out of; "
+                        "span-only already bounds the head on this path, so leave "
+                        "use_chunked_lm_head off when logits_keep_positions is set"
+                    )
+            else:
+                keep_rows = output_args.get("keep_rows")
+                if keep_rows is not None and not (
+                    len(keep_rows) == 1 and torch.equal(keep_rows[0], output_args["keep_union"])
+                ):
+                    raise NotImplementedError(
+                        "the chunked head returns reductions instead of logits, and the padded "
+                        "span-only branch has no logits to gather each row's span out of: with "
+                        "use_chunked_lm_head it scores one row per micro-batch, its kept positions "
+                        "ascending (ppo_micro_batch_size_per_gpu=1, or use_remove_padding)"
+                    )
+                if not _is_unit_temperature(temperature_item):
+                    assert bool((temperature == temperature[0]).all()), (
+                        "the chunked head does not support per sample temperature yet"
+                    )
+                    model_inputs["temperature"] = max(float(temperature[0]), 1e-8)
             model_inputs["distill_topk"] = distill_topk
             model_inputs["distill_chunk_size"] = self.model_config.get("chunked_lm_head_size", 512)
             output_args["chunked_distill"] = True
