@@ -107,6 +107,14 @@ class RepromptTeacher(SDPOTeacher):
         text = self.tokenizer.decode(response_ids, skip_special_tokens=True)
         return remove_thinking_trace(text) if self.remove_thinking_from_demonstration else text
 
+    def trajectory_text(self, segments: list[tuple[torch.Tensor, torch.Tensor]]) -> str:
+        """A solution's text from its segments' responses and masks, in order; a project teacher may show its turns
+        its own way."""
+        return "\n".join(
+            generated_text(self.tokenizer, response, mask, self.remove_thinking_from_demonstration)
+            for response, mask in segments
+        )
+
     def reprompted(self, inputs: TeacherInputs) -> list[bool]:
         """Whether each row may be reprompted: with ``reprompt_successes`` off, only a failed trajectory's."""
         if self.reprompt_successes:
@@ -133,14 +141,8 @@ class RepromptTeacher(SDPOTeacher):
 
         def text_of(traj) -> str:
             if traj not in texts:
-                texts[traj] = "\n".join(
-                    generated_text(
-                        self.tokenizer,
-                        inputs.responses[i],
-                        inputs.response_mask[i],
-                        self.remove_thinking_from_demonstration,
-                    )
-                    for i in sorted(rows_of_traj[traj], key=segment)
+                texts[traj] = self.trajectory_text(
+                    [(inputs.responses[i], inputs.response_mask[i]) for i in sorted(rows_of_traj[traj], key=segment)]
                 )
             return texts[traj]
 

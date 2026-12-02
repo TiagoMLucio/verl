@@ -32,6 +32,7 @@ __all__ = [
     "collect_feedback",
     "extract_prompt_text",
     "feedback_of_trajectories",
+    "generated_runs",
     "generated_text",
     "inserted_tokens",
     "insertion_metrics",
@@ -80,7 +81,7 @@ def writer_hint_of_rows(extra_fields: list[dict], traj_of_row: list) -> list[Opt
     ``turn_hints`` (a later segment ships none); None where the trajectory has no hint."""
     hint_of_traj: dict[Any, str] = {}
     for traj, ef in zip(traj_of_row, extra_fields, strict=True):
-        hints = sorted((h for h in ef.get("turn_hints") or [] if isinstance(h[1], str) and h[1].strip()))
+        hints = sorted(h for h in ef.get("turn_hints") or [] if isinstance(h[1], str) and h[1].strip())
         if hints and traj not in hint_of_traj:
             hint_of_traj[traj] = hints[0][1]
     return [hint_of_traj.get(traj) for traj in traj_of_row]
@@ -122,9 +123,9 @@ def remove_thinking_trace(text: str) -> str:
     return re.sub(r"<think>.*?</think>\s*", "", text, flags=re.DOTALL)
 
 
-def generated_text(tokenizer, response: torch.Tensor, mask: torch.Tensor, remove_thinking: bool) -> str:
-    """A row's generated text: each run of generated tokens (``mask``) decoded without special tokens and joined
-    by newlines, so a multi-turn response leaves out what the environment returned between its turns. With
+def generated_runs(tokenizer, response: torch.Tensor, mask: torch.Tensor, remove_thinking: bool) -> list[str]:
+    """A row's generated text: each run of generated tokens (``mask``) decoded without special tokens, so a
+    multi-turn response leaves out what the environment returned between its turns. With
     ``remove_thinking`` a run also loses its thinking: its ``<think>`` sections, the text up to a close with no
     opening (the generation prompt holds that tag) and, in a row with such a close, a run that never closes its
     thinking; a run left empty is dropped. A single-turn response is one run."""
@@ -132,7 +133,7 @@ def generated_text(tokenizer, response: torch.Tensor, mask: torch.Tensor, remove
     breaks = (torch.nonzero(kept[1:] != kept[:-1] + 1).flatten() + 1).tolist()
     texts = [tokenizer.decode(response[run], skip_special_tokens=True) for run in torch.tensor_split(kept, breaks)]
     if not remove_thinking:
-        return "\n".join(texts)
+        return texts
     texts = [remove_thinking_trace(text) for text in texts]
     opens_inside = any("</think>" in text for text in texts)
     texts = [
@@ -140,7 +141,12 @@ def generated_text(tokenizer, response: torch.Tensor, mask: torch.Tensor, remove
         for text in texts
         if "</think>" in text or not opens_inside
     ]
-    return "\n".join(text for text in texts if text.strip())
+    return [text for text in texts if text.strip()]
+
+
+def generated_text(tokenizer, response: torch.Tensor, mask: torch.Tensor, remove_thinking: bool) -> str:
+    """A row's :func:`generated_runs`, joined by newlines."""
+    return "\n".join(generated_runs(tokenizer, response, mask, remove_thinking))
 
 
 def select_solution_row(
