@@ -437,10 +437,17 @@ def sdpo_ppo_loss(
         self_distillation_mask.sum().item() == 0 if self_distillation_mask is not None else False
     )
     metric_aggregation = _loss_metric_aggregation(config, data)
+    # sd_coef, times this step's factor of self_distillation.sd_decay as the trainer ships it
+    sd_weight = float(getattr(sdpo_config, "sd_coef", 1.0)) * float(
+        tu.get_non_tensor_data(data=data, key="sd_decay_factor", default=1.0)
+    )
+    metrics["self_distillation/sd_weight"] = sd_weight
     # term-level values, normalised like the loss itself, so they add over micro-batches like pg_loss
-    loss_like = {key: metrics.pop(key) for key in ("self_distillation/grad_proxy_sd_term",) if key in metrics}
+    loss_like = {
+        key: sd_weight * metrics.pop(key) for key in ("self_distillation/grad_proxy_sd_term",) if key in metrics
+    }
 
-    policy_loss = loss
+    policy_loss = sd_weight * loss
     if outcome_on:
         outcome_batch_size = tu.get_non_tensor_data(data=data, key="outcome_trajectories", default=None)
         outcome_loss, outcome_metrics = compute_outcome_nll_loss(

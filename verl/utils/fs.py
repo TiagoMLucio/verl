@@ -274,6 +274,29 @@ def copy_local_path_from_hdfs(
         return src
 
 
+def thin_checkpoints(root: str, latest: int, every: int) -> list[str]:
+    """Delete the ``global_step_N`` folders under ``root`` older than ``latest`` whose N is not a multiple of ``every``.
+
+    What is left is every ``every``-th step and the latest one, so a crash resumes from the step before it."""
+    if not isinstance(every, int) or isinstance(every, bool) or every < 1:
+        raise ValueError(f"keep_ckpt_every must be a positive integer, got {every!r}")
+    removed = []
+    for name in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+        step = name[len("global_step_"):] if name.startswith("global_step_") else ""
+        if step.isdigit() and int(step) < latest and int(step) % every:
+            shutil.rmtree(os.path.join(root, name), ignore_errors=True)
+            removed.append(name)
+    return removed
+
+
+def write_atomic(path: str, text: str) -> None:
+    """Write ``text`` to ``path`` through a temporary file beside it, so a reader sees the old text or the new one."""
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
 def local_mkdir_safe(path):
     """_summary_
     Thread-safe directory creation function that ensures the directory is created

@@ -17,6 +17,7 @@ folded into a fresh single-turn prompt. Pure functions over :class:`RepromptCont
 :class:`~verl.trainer.ppo.sdpo.reprompt_teacher.RepromptTeacher`), which owns the batch
 plumbing."""
 
+import json
 import re
 from collections import defaultdict
 from dataclasses import dataclass
@@ -37,6 +38,7 @@ __all__ = [
     "success_rows_by_uid",
     "supervision_source_metrics",
     "tokenize_reprompt_batch",
+    "writer_hint_of_rows",
 ]
 
 
@@ -67,6 +69,17 @@ class RepromptContext:
 def segment_prompt_of(extra_fields: dict) -> Optional[list[dict]]:
     """The condensed history a segment past the first was generated from; None for segment 0."""
     return extra_fields.get("segment_prompt") if extra_fields.get("segment_index", 0) else None
+
+
+def writer_hint_of_rows(extra_fields: list[dict], traj_of_row: list) -> list[Optional[str]]:
+    """The note writer's first hint of each row's trajectory, from whichever of its segments shipped
+    ``turn_hints`` (a later segment ships none); None where the trajectory has no hint."""
+    hint_of_traj: dict[Any, str] = {}
+    for traj, ef in zip(traj_of_row, extra_fields, strict=True):
+        hints = sorted((h for h in ef.get("turn_hints") or [] if isinstance(h[1], str) and h[1].strip()))
+        if hints and traj not in hint_of_traj:
+            hint_of_traj[traj] = hints[0][1]
+    return [hint_of_traj.get(traj) for traj in traj_of_row]
 
 
 def collect_feedback(feedback: Any, batch_size: int) -> list[Any]:
@@ -131,7 +144,8 @@ def supervision_source_metrics(
     n_traces = len(set(traj_of_row))
     success_by_uid = success_rows_by_uid(uids, seq_scores, options.success_reward_threshold)
     has_solution = [
-        select_solution_row(i, success_by_uid, uids, options.dont_reprompt_on_self_success) is not None
+        options.feedback_source == "reward"
+        and select_solution_row(i, success_by_uid, uids, options.dont_reprompt_on_self_success) is not None
         for i in range(len(uids))
     ]
     unique_uids = set(uids)
@@ -192,10 +206,30 @@ def build_reprompt_messages(ctx: RepromptContext, solution: Optional[str], optio
 
 
 def tokenize_reprompt_batch(
-    tokenizer, messages: list[list[dict]], options, apply_chat_template_kwargs=None
+    tokenizer, messages: list[list[dict]], options, apply_chat_template_kwargs=None, tools=None
 ) -> list[torch.Tensor]:
-    """Tokenize the reprompts as one left-padded batch capped at ``options.max_reprompt_len``
-    (truncated on ``options.reprompt_truncation``) and return each row without its padding."""
+    """Tokenize the reprompts as left-padded batches capped at ``options.max_reprompt_len``
+    (truncated on ``options.reprompt_truncation``) and return each row without its padding.
+    ``tools`` holds each row's tool declarations (None: none), rendered as the student's prompt was."""
+    groups: dict[str, list[int]] = defaultdict(list)
+    for i in range(len(messages)):
+        row_tools = tools[i] if tools else None
+        groups[json.dumps(row_tools, sort_keys=True) if row_tools else ""].append(i)
+    rows: list[Optional[torch.Tensor]] = [None] * len(messages)
+    for key, members in groups.items():
+        tokenized = _tokenize_group(
+            tokenizer,
+            [messages[i] for i in members],
+            options,
+            apply_chat_template_kwargs,
+            tools[members[0]] if key else None,
+        )
+        for i, ids in zip(members, tokenized, strict=True):
+            rows[i] = ids
+    return rows
+
+
+def _tokenize_group(tokenizer, messages, options, apply_chat_template_kwargs, tools) -> list[torch.Tensor]:
     if not messages:
         return []
     apply_kwargs = dict(
@@ -208,6 +242,8 @@ def tokenize_reprompt_batch(
         truncation=True,
         **dict(apply_chat_template_kwargs or {}),
     )
+    if tools:
+        apply_kwargs["tools"] = tools
     sides = tokenizer.padding_side, tokenizer.truncation_side
     tokenizer.padding_side = "left"
     tokenizer.truncation_side = options.reprompt_truncation

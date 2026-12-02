@@ -17,6 +17,7 @@ by ``_target_`` and owns its options; and the trainer's teacher-build step write
 fields and the batch metrics a reprompt run logs."""
 
 import inspect
+import json
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
@@ -54,8 +55,10 @@ class ToyTokenizer:
         self.last_batch = None
 
     @staticmethod
-    def render(messages, add_generation_prompt):
+    def render(messages, add_generation_prompt, tools=None):
         text = "".join(f"<{m['role']}>{m['content']}</>" for m in messages)
+        if tools:
+            text = f"<tools>{json.dumps(tools)}</>" + text
         return text + "<assistant>" if add_generation_prompt else text
 
     def encode(self, text, add_special_tokens=False):
@@ -66,11 +69,12 @@ class ToyTokenizer:
         return "".join(chr(int(i)) for i in ids)
 
     def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **kwargs):
+        tools = kwargs.get("tools")
         if not tokenize:
-            return self.render(messages, add_generation_prompt)
+            return self.render(messages, add_generation_prompt, tools)
         self.last_batch = messages
         max_length = kwargs["max_length"]
-        rows = [self.encode(self.render(conv, add_generation_prompt)) for conv in messages]
+        rows = [self.encode(self.render(conv, add_generation_prompt, tools)) for conv in messages]
         rows = [r[-max_length:] if self.truncation_side == "left" else r[:max_length] for r in rows]
         width = max(len(r) for r in rows)
         ids = torch.zeros((len(rows), width), dtype=torch.int64)
@@ -169,6 +173,62 @@ def test_reprompt_teacher_messages_masks_and_lazy_decode():
         assert torch.equal(out.fields["teacher_input_ids"][i], torch.cat([prompt, responses[i]]))
         used = int(out.fields["self_distillation_mask"][i])
         assert torch.equal(out.fields["loss_mask"][i], inputs.response_mask[i] * used)
+
+
+TOOLS_A = [{"type": "function", "function": {"name": "bash"}}]
+TOOLS_B = [{"type": "function", "function": {"name": "edit"}}]
+
+
+def test_reprompt_renders_the_tool_declarations_the_student_prompt_was_rendered_with():
+    tok = ToyTokenizer()
+    extra = [{"tools_schemas": TOOLS_A}, {"tools_schemas": None}, {}, {"tools_schemas": TOOLS_B}]
+    inputs = _inputs(extra, ["a"] * 4, [0.0] * 4, ["fb"] * 4)
+    teacher = RepromptTeacher(tok, success_reward_threshold=1.0)
+    out = teacher.build(inputs)
+    for i, tools in enumerate([TOOLS_A, None, None, TOOLS_B]):
+        student = ids(ToyTokenizer.render(inputs.raw_prompts[i][:1], add_generation_prompt=False, tools=tools))
+        teacher_ids = out.fields["teacher_input_ids"][i]
+        assert torch.equal(teacher_ids[: len(student)], student), "same system and tool block as the student prompt"
+        assert ("<tools>" in "".join(chr(int(t)) for t in teacher_ids)) == (tools is not None)
+
+
+def test_writer_hint_source_is_the_prompt_context_without_sibling_solutions():
+    tok = ToyTokenizer()
+    hint = [[0, "look at is_adult first"]]
+    # traj t0 failed with a hint on its first segment (its second ships none), t1 failed unhinted, t2 solved:
+    # all share one uid, so the paper's teacher would use t2 as the solution
+    extra = [
+        {"turn_hints": hint},
+        {"turn_hints": [], "segment_index": 1, "segment_prompt": SEGMENT_PROMPT},
+        {"turn_hints": []},
+        {},
+    ]
+    inputs = _inputs(extra, ["a"] * 4, [0.0, 0.0, 0.0, 1.0], ["fb0", "fb1", "fb2", None])
+    inputs.traj_of_row = ["t0", "t0", "t1", "t2"]
+    teacher = RepromptTeacher(tok, success_reward_threshold=1.0, feedback_source="writer_hint")
+    out = teacher.build(inputs)
+
+    assert tok.decode_calls == 0, "no sibling solution is decoded"
+    assert out.fields["self_distillation_mask"].tolist() == [1.0, 1.0, 0.0, 0.0]
+    section = teacher.feedback_template.format(feedback_raw="look at is_adult first")
+    assert tok.last_batch[0] == [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": teacher.reprompt_template.format(prompt="task 0", solution="", feedback=section)},
+    ]
+    assert tok.last_batch[1] == SEGMENT_PROMPT + [
+        {"role": "user", "content": teacher.reprompt_template.format(prompt="", solution="", feedback=section)}
+    ]
+    assert tok.last_batch[2:] == [inputs.raw_prompts[2], inputs.raw_prompts[3]]
+    for i, used in enumerate([1, 1, 0, 0]):
+        assert torch.equal(out.fields["loss_mask"][i], inputs.response_mask[i] * used)
+    metrics = teacher.trajectory_metrics(out, inputs, [], [])
+    assert metrics["self_distillation/feedback_used_fraction"] == pytest.approx(1 / 3)
+
+
+def test_feedback_source_is_validated_and_defaults_to_the_reward():
+    assert RepromptTeacher(ToyTokenizer(), success_reward_threshold=1.0).feedback_source == "reward"
+    with pytest.raises(ValueError, match="feedback_source"):
+        RepromptTeacher(ToyTokenizer(), success_reward_threshold=1.0, feedback_source="hint")
 
 
 def test_reprompt_truncation_side_scoped_to_the_reprompt():
@@ -350,6 +410,7 @@ def test_trainer_reprompt_batch_fields_and_metrics(monkeypatch):
     )))
     tok = ToyTokenizer()
     trainer = object.__new__(main_ppo_sync.PPOTrainer)
+    trainer.global_steps = 1
     trainer.config = OmegaConf.create(
         {"actor_rollout_ref": {"actor": {"policy_loss": {"loss_mode": "sdpo"}, "self_distillation": sd}}}
     )
@@ -499,6 +560,7 @@ def _traj_mean_trainer(monkeypatch, ppo_mini_batch_size=4, ppo_epochs=1, success
     )))
     tok = ToyTokenizer()
     trainer = object.__new__(main_ppo_sync.PPOTrainer)
+    trainer.global_steps = 1
     trainer.config = OmegaConf.create({
         "actor_rollout_ref": {
             "actor": {

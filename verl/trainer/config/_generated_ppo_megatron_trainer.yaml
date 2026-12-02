@@ -170,6 +170,8 @@ actor_rollout_ref:
       success_nll_coef: 0.0
       pg_coef: 0.0
       pg_failures: true
+      sd_coef: 1.0
+      sd_decay: null
       _recursive_: false
       teacher:
         _target_: verl.trainer.ppo.sdpo.RepromptTeacher
@@ -202,6 +204,7 @@ actor_rollout_ref:
 
           '
         environment_feedback_only_without_solution: true
+        feedback_source: reward
         chat_template_kwargs: {}
     router_replay:
       _target_: verl.workers.config.RouterReplayConfig
@@ -345,6 +348,7 @@ actor_rollout_ref:
     disable_log_stats: true
     do_sample: true
     'n': 1
+    seed: null
     over_sample_rate: 0
     multi_stage_wake_up: false
     engine_kwargs:
@@ -949,6 +953,7 @@ trainer:
   default_local_dir: checkpoints/${trainer.project_name}/${trainer.experiment_name}
   max_actor_ckpt_to_keep: null
   max_critic_ckpt_to_keep: null
+  keep_ckpt_every: null
   ray_wait_register_center_timeout: 300
   device: cuda
 global_profiler:

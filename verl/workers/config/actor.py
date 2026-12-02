@@ -47,6 +47,14 @@ __all__ = [
 ]
 
 
+def sd_decay_weight(sd_decay, step: int) -> float:
+    """The factor ``self_distillation.sd_decay`` puts on sd_coef at training step ``step``."""
+    if sd_decay is None:
+        return 1.0
+    start, end = sd_decay
+    return min(1.0, max(0.0, (end - step) / (end - start)))
+
+
 @dataclass
 class SelfDistillationConfig(BaseConfig):
     """Configuration for self-distillation loss.
@@ -82,6 +90,10 @@ class SelfDistillationConfig(BaseConfig):
         pg_failures (bool): Whether rows scoring below their group's mean (failed attempts) take the
             policy-gradient term; False keeps it on the rows above the mean and leaves the failures their
             distillation alone.
+        sd_coef (float): Weight of the distillation term: the loss is pg_coef x PG + sd_coef x SD, so with
+            pg_coef 1 it is GRPO + lambda x SD with lambda = sd_coef.
+        sd_decay (Optional[list[int]]): ``[start, end]`` training steps: the distillation weight keeps sd_coef
+            through step ``start``, falls linearly to 0 at step ``end`` and stays 0 after. None keeps sd_coef.
         teacher (dict): The teacher block: ``_target_`` plus the teacher's own options.
             ``verl.trainer.ppo.sdpo.RepromptTeacher`` is the paper's (a fresh prompt carrying a
             successful sibling's solution and the environment feedback); a project teacher
@@ -102,6 +114,8 @@ class SelfDistillationConfig(BaseConfig):
     success_nll_coef: float = 0.0
     pg_coef: float = 0.0
     pg_failures: bool = True
+    sd_coef: float = 1.0
+    sd_decay: Optional[list[int]] = None
     teacher: dict[str, Any] = field(default_factory=lambda: {"_target_": "verl.trainer.ppo.sdpo.RepromptTeacher"})
     _recursive_: bool = False
 
@@ -136,6 +150,17 @@ class SelfDistillationConfig(BaseConfig):
             raise ValueError(f"self_distillation.pg_coef must be >= 0, got {self.pg_coef}")
         if not self.pg_failures and self.pg_coef <= 0:
             raise ValueError("self_distillation.pg_failures=False routes rows of the policy-gradient term: pg_coef > 0")
+        if self.sd_coef is None or self.sd_coef < 0:
+            raise ValueError(f"self_distillation.sd_coef must be >= 0, got {self.sd_coef}")
+        if self.sd_decay is not None:
+            decay = list(self.sd_decay)
+            if len(decay) != 2 or not all(isinstance(s, int) and not isinstance(s, bool) for s in decay) or not (
+                0 <= decay[0] < decay[1]
+            ):
+                raise ValueError(
+                    f"self_distillation.sd_decay must be [start, end] training steps with 0 <= start < end, "
+                    f"got {self.sd_decay}"
+                )
         if not self.teacher or "_target_" not in self.teacher:
             raise ValueError(
                 "self_distillation.teacher must carry a _target_ naming the teacher class "

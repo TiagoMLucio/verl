@@ -1128,8 +1128,10 @@ def test_a_constant_length_field_is_on_no_grid_even_where_a_pad_row_matches_it(s
 
 def test_a_causal_forward_does_not_see_the_tail_it_is_cut_from():
     """Why the cut is exact rather than an approximation, on the attention itself: under a causal
-    mask, dropping a suffix leaves every earlier position's output bit-identical, so the student's
-    log-probs on the supervised spans are what the whole row would have produced."""
+    mask, dropping a suffix leaves every earlier position's output unchanged up to rounding, so the
+    student's log-probs on the supervised spans are what the whole row would have produced. The
+    kernel may block a shorter row differently (aarch64), which moves only the last bits; seeing
+    the tail moves an output by far more than the tolerance."""
     torch.manual_seed(0)
     q, k, v = (torch.randn(1, 2, 16, 8, dtype=torch.float64) for _ in range(3))
     keep = 9
@@ -1138,4 +1140,4 @@ def test_a_causal_forward_does_not_see_the_tail_it_is_cut_from():
     cut = torch.nn.functional.scaled_dot_product_attention(
         q[:, :, :keep], k[:, :, :keep], v[:, :, :keep], is_causal=True
     )
-    assert torch.equal(cut, whole[:, :, :keep])
+    torch.testing.assert_close(cut, whole[:, :, :keep], atol=1e-7, rtol=1e-7)

@@ -195,6 +195,9 @@ trainer:
   # Maximum number of critic checkpoints to keep
   max_critic_ckpt_to_keep: null
 
+  # After each save, delete older global_step folders except every Nth step; null keeps all
+  keep_ckpt_every: null
+
   # Timeout (in seconds) for Ray worker to wait for registration
   ray_wait_register_center_timeout: 300
 

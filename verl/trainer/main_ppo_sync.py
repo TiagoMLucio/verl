@@ -105,6 +105,7 @@ from verl.utils.seqlen_balancing import calculate_workload, get_seqlen_balanced_
 from verl.utils.tensordict_utils import list_of_dict_to_tensordict
 from verl.utils.tracking import Tracking, ValidationGenerationsLogger
 from verl.workers.config import CriticConfig, DistillationConfig
+from verl.workers.config.actor import sd_decay_weight
 from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker, TrainingWorkerConfig
 from verl.workers.rollout.llm_server import LLMServerManager
 from verl.workers.utils.losses import value_loss
@@ -257,6 +258,28 @@ def _raise_if_all_rollouts_failed(exit_reasons: list, global_steps: int) -> None
         raise RuntimeError(
             f"All rollouts failed at global_steps={global_steps}: "
             f"{dict(Counter(exit_reasons)) or 'no rollout returned'}"
+        )
+
+
+#: The share of a step's reflected failures, in percent, whose writer calls may be lost before the step stops.
+WRITER_UNSERVED_MAX_PERCENT = 10
+
+
+def _raise_if_writer_unserved(extra_fields: list[dict], global_steps: int) -> None:
+    """A step whose hint writer could not serve more than WRITER_UNSERVED_MAX_PERCENT of the failures it was asked
+    about would train on a partial batch of hints: stop the run before the update. A trajectory the writer was never
+    asked about (writer off, past its last step, a success) reports no outcome, so such a step never stops."""
+    outcomes = [
+        float((ef.get("timings") or {})["reflect_failed"])
+        for ef in extra_fields
+        if not int(ef.get("segment_index", 0) or 0) and "reflect_failed" in (ef.get("timings") or {})
+    ]
+    failed = sum(1 for value in outcomes if value > 0)
+    # in integers, so exactly the limit passes
+    if failed * 100 > WRITER_UNSERVED_MAX_PERCENT * len(outcomes):
+        raise RuntimeError(
+            f"The hint writer could not serve {failed} of the {len(outcomes)} failed trajectories it reflected at "
+            f"global_steps={global_steps}, more than {WRITER_UNSERVED_MAX_PERCENT}%: stopping before the update"
         )
 
 
@@ -1128,7 +1151,7 @@ class PPOTrainer:
 
     def _save_checkpoint(self):
         """Save actor, critic, and dataloader checkpoints to local (and optionally remote) storage."""
-        from verl.utils.fs import local_mkdir_safe
+        from verl.utils.fs import local_mkdir_safe, thin_checkpoints, write_atomic
 
         local_global_step_folder = os.path.join(
             self.config.trainer.default_local_dir, f"global_step_{self.global_steps}"
@@ -1199,8 +1222,12 @@ class PPOTrainer:
         local_latest_checkpointed_iteration = os.path.join(
             self.config.trainer.default_local_dir, "latest_checkpointed_iteration.txt"
         )
-        with open(local_latest_checkpointed_iteration, "w") as f:
-            f.write(str(self.global_steps))
+        write_atomic(local_latest_checkpointed_iteration, str(self.global_steps))
+        keep_every = self.config.trainer.get("keep_ckpt_every", None)
+        if keep_every:
+            removed = thin_checkpoints(self.config.trainer.default_local_dir, self.global_steps, keep_every)
+            if removed:
+                logger.info(f"Removed checkpoints {removed} (keeping every {keep_every}th step and the latest)")
 
     def _validate(self) -> dict[str, float]:
         # Lists to collect samples for the table
@@ -1717,6 +1744,15 @@ class PPOTrainer:
 
         batch_size = len(batch.keys)
         extra_fields = [ef if isinstance(ef, dict) else {} for ef in data["extra_fields"]]
+        prepared = self.sdpo_teacher.prepare(extra_fields)
+        _raise_if_writer_unserved(extra_fields, self.global_steps)
+        if prepared:
+            metrics.update(prepared)
+            tq.kv_batch_put(
+                keys=batch.keys,
+                partition_id=batch.partition_id,
+                fields=list_of_dict_to_tensordict([{"extra_fields": ef} for ef in extra_fields]),
+            )
         seq_scores = data["rm_scores"].to_padded_tensor(padding=0.0).sum(dim=-1).tolist()
         feedback = [None] * batch_size
         if cfg.include_environment_feedback:
@@ -2210,6 +2246,8 @@ class PPOTrainer:
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
         }
         self._sdpo_span_rows = []
+        if sdpo_enabled and self_distillation_cfg.get("sd_decay") is not None:
+            extra_info["sd_decay_factor"] = sd_decay_weight(self_distillation_cfg.sd_decay, self.global_steps)
         if self.config.actor_rollout_ref.actor.get("loss_agg_mode") == "traj-mean-token-mean":
             # one optimizer step over the whole update batch, whatever condensation and the
             # drop left of it (ActorConfig.validate pins mini == train batch and one epoch)

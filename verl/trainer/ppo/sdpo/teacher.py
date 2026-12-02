@@ -49,6 +49,11 @@ class SDPOTeacher(ABC):
         self.apply_chat_template_kwargs = dict(apply_chat_template_kwargs or {})
         self.success_reward_threshold = success_reward_threshold
 
+    def prepare(self, extra_fields: list[dict]) -> dict:
+        """Before the build, with the rollout engines asleep: a teacher may complete the rows' ``extra_fields`` in
+        place; the trainer then writes them back and logs the metrics returned (none: nothing changed)."""
+        return {}
+
     @abstractmethod
     def build(self, inputs: TeacherInputs) -> TeacherBatch:
         """The teacher fields and metrics for one batch."""

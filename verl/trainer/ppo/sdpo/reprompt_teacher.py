@@ -29,6 +29,7 @@ from verl.trainer.ppo.sdpo.reprompt import (
     success_rows_by_uid,
     supervision_source_metrics,
     tokenize_reprompt_batch,
+    writer_hint_of_rows,
 )
 from verl.trainer.ppo.sdpo.teacher import SDPOTeacher
 
@@ -60,6 +61,7 @@ class RepromptTeacher(SDPOTeacher):
             "\nThe following is feedback from your unsuccessful earlier attempt:\n\n{feedback_raw}\n\n"
         ),
         environment_feedback_only_without_solution: bool = True,
+        feedback_source: str = "reward",
         chat_template_kwargs: Optional[dict] = None,
     ):
         super().__init__(
@@ -70,6 +72,8 @@ class RepromptTeacher(SDPOTeacher):
         )
         if reprompt_truncation not in ("right", "left"):
             raise ValueError(f"reprompt_truncation must be right|left, got {reprompt_truncation!r}")
+        if feedback_source not in ("reward", "writer_hint"):
+            raise ValueError(f"feedback_source must be reward|writer_hint, got {feedback_source!r}")
         # empty falls back to the dataset's kwargs, which is what the paper repro renders with
         self.template_kwargs = dict(chat_template_kwargs) if chat_template_kwargs else self.apply_chat_template_kwargs
         self.max_reprompt_len = max_reprompt_len
@@ -80,6 +84,12 @@ class RepromptTeacher(SDPOTeacher):
         self.solution_template = solution_template
         self.feedback_template = feedback_template
         self.environment_feedback_only_without_solution = environment_feedback_only_without_solution
+        self.feedback_source = feedback_source
+
+    def feedback_of(self, inputs: TeacherInputs) -> list[Optional[str]]:
+        if self.feedback_source == "writer_hint":
+            return writer_hint_of_rows(inputs.extra_fields, inputs.traj_of_row)
+        return inputs.feedback
 
     def solution_text(self, response_ids: torch.Tensor) -> str:
         text = self.tokenizer.decode(response_ids, skip_special_tokens=True)
@@ -88,21 +98,24 @@ class RepromptTeacher(SDPOTeacher):
     def build(self, inputs: TeacherInputs) -> TeacherBatch:
         success_by_uid = success_rows_by_uid(inputs.uids, inputs.seq_scores, self.success_reward_threshold)
         solution_row = [
-            select_solution_row(i, success_by_uid, inputs.uids, self.dont_reprompt_on_self_success)
+            None
+            if self.feedback_source == "writer_hint"
+            else select_solution_row(i, success_by_uid, inputs.uids, self.dont_reprompt_on_self_success)
             for i in range(len(inputs))
         ]
         solution_text = {row: self.solution_text(inputs.responses[row]) for row in set(solution_row) - {None}}
         contexts = [
             RepromptContext(raw_prompt=raw_prompt, feedback=feedback, segment_prompt=segment_prompt_of(extra_fields))
             for raw_prompt, feedback, extra_fields in zip(
-                inputs.raw_prompts, inputs.feedback, inputs.extra_fields, strict=True
+                inputs.raw_prompts, self.feedback_of(inputs), inputs.extra_fields, strict=True
             )
         ]
         messages = [
             build_reprompt_messages(ctx, None if row is None else solution_text[row], self)
             for ctx, row in zip(contexts, solution_row, strict=True)
         ]
-        prompts = tokenize_reprompt_batch(self.tokenizer, messages, self, self.template_kwargs)
+        tools = [ef.get("tools_schemas") for ef in inputs.extra_fields]
+        prompts = tokenize_reprompt_batch(self.tokenizer, messages, self, self.template_kwargs, tools)
         reprompt_mask = [
             row is not None
             or prompt_feedback_used(ctx.feedback, row is not None, self.environment_feedback_only_without_solution)
@@ -125,5 +138,5 @@ class RepromptTeacher(SDPOTeacher):
         self, batch: TeacherBatch, inputs: TeacherInputs, supervised_per_row: list[float], weights: list[float]
     ) -> dict:
         return supervision_source_metrics(
-            inputs.uids, inputs.seq_scores, inputs.feedback, inputs.extra_fields, inputs.traj_of_row, self
+            inputs.uids, inputs.seq_scores, self.feedback_of(inputs), inputs.extra_fields, inputs.traj_of_row, self
         )
