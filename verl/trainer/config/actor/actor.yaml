@@ -313,6 +313,9 @@ self_distillation:
   # [start, end] training steps: the distillation weight keeps sd_coef through start, linearly to 0 at end (null = always)
   sd_decay: null
 
+  # Distil only the tokens whose target moved more than this much probability mass off the no-note teacher (null = all)
+  contrast_gate: null
+
   # The teacher block (config group sdpo_teacher, selected in the trainer defaults) is built by
   # verl.trainer.ppo.sdpo.make_teacher with the tokenizer, not by hydra with the actor config
   _recursive_: false

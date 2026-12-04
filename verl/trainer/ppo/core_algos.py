@@ -1328,6 +1328,9 @@ def _distillation_signal_metrics(
 # per-span records, not a scalar: carried through the metrics dict and popped before reduction
 SDPO_SPAN_ROWS_KEY = "self_distillation/span_rows"
 
+# a micro-batch's count of the tokens contrast_gate kept: the engine reads it to make the update their mean
+SDPO_KEPT_TOKENS_KEY = "self_distillation/kept_tokens"
+
 
 @torch.no_grad()
 def _distillation_span_rows(
@@ -1422,6 +1425,12 @@ SDPO_RATIO_METRICS = (
         "self_distillation/grad_proxy_sd__sum",
         "self_distillation/supervised_tokens__sum",
     ),
+    (
+        "self_distillation/gate_kept_fraction",
+        "self_distillation/supervised_tokens__sum",
+        "self_distillation/gate_tokens__sum",
+    ),
+    ("self_distillation/gate_loss", "self_distillation/gate_loss__sum", "self_distillation/supervised_tokens__sum"),
     ("outcome/grad_proxy_nll", "outcome/grad_proxy_nll__sum", "outcome/tokens__sum"),
     ("outcome/nll_per_token", "outcome/nll__sum", "outcome/tokens__sum"),
     ("self_distillation/grad_proxy_kl", "self_distillation/grad_proxy_kl__sum", "self_distillation/kl_tokens__sum"),
@@ -1713,6 +1722,10 @@ def compute_self_distillation_loss(
         raise ValueError("a contrast teacher needs full-logit top-k distillation (distillation_topk set).")
     if anchor_topk_log_probs is not None and contrast_topk_log_probs is None:
         raise ValueError("an anchor teacher only anchors a contrast (contrast_topk_log_probs set).")
+    gate = getattr(self_distillation_config, "contrast_gate", None)
+    gate_tokens = float(loss_mask.sum())
+    if gate is not None and anchor_topk_log_probs is None and gate_tokens:
+        raise ValueError("contrast_gate reads the anchored contrast target: the teacher returned no anchor.")
 
     distill_variant = "rkl_token"
     if self_distillation_config.full_logit_distillation:
@@ -1750,6 +1763,10 @@ def compute_self_distillation_loss(
                     to_bins(contrast_topk_log_probs),
                     anchor=anchor_distill_log_probs,
                 )
+            if gate is not None and anchor_distill_log_probs is not None:
+                # the probability mass the note moved off the no-note teacher
+                moved = 0.5 * (teacher_distill_log_probs.exp() - anchor_distill_log_probs.exp()).abs().sum(-1)
+                loss_mask = loss_mask * (moved > gate).to(loss_mask.dtype)
         else:
             if student_all_log_probs is None or teacher_all_log_probs is None:
                 raise ValueError("full_logit_distillation requires student_all_log_probs and teacher_all_log_probs.")
@@ -1824,6 +1841,10 @@ def compute_self_distillation_loss(
         )
 
     loss = aggregate(per_token_loss)
+    if gate is not None:
+        metrics[SDPO_KEPT_TOKENS_KEY] = float(loss_mask.sum())
+        metrics["self_distillation/gate_tokens__sum"] = gate_tokens
+        metrics["self_distillation/gate_loss__sum"] = float(verl_F.masked_sum(per_token_loss.detach(), loss_mask))
     if contrast_topk_log_probs is not None:
         metrics.update(
             _contrast_metrics(

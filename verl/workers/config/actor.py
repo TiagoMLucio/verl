@@ -94,6 +94,10 @@ class SelfDistillationConfig(BaseConfig):
             pg_coef 1 it is GRPO + lambda x SD with lambda = sd_coef.
         sd_decay (Optional[list[int]]): ``[start, end]`` training steps: the distillation weight keeps sd_coef
             through step ``start``, falls linearly to 0 at step ``end`` and stays 0 after. None keeps sd_coef.
+        contrast_gate (Optional[float]): With the anchored contrast target, distil only the tokens whose target
+            moved more than this much probability mass off the no-note teacher's distribution (half the L1 distance
+            over the bins); the update is then the mean over those tokens alone, which needs
+            loss_agg_mode=token-mean and no other loss term. None distils every supervised token.
         teacher (dict): The teacher block: ``_target_`` plus the teacher's own options.
             ``verl.trainer.ppo.sdpo.RepromptTeacher`` is the paper's (a fresh prompt carrying a
             successful sibling's solution and the environment feedback); a project teacher
@@ -116,6 +120,7 @@ class SelfDistillationConfig(BaseConfig):
     pg_failures: bool = True
     sd_coef: float = 1.0
     sd_decay: Optional[list[int]] = None
+    contrast_gate: Optional[float] = None
     teacher: dict[str, Any] = field(default_factory=lambda: {"_target_": "verl.trainer.ppo.sdpo.RepromptTeacher"})
     _recursive_: bool = False
 
@@ -161,6 +166,8 @@ class SelfDistillationConfig(BaseConfig):
                     f"self_distillation.sd_decay must be [start, end] training steps with 0 <= start < end, "
                     f"got {self.sd_decay}"
                 )
+        if self.contrast_gate is not None and not 0.0 <= self.contrast_gate < 1.0:
+            raise ValueError(f"self_distillation.contrast_gate must be in [0,1), got {self.contrast_gate}")
         if not self.teacher or "_target_" not in self.teacher:
             raise ValueError(
                 "self_distillation.teacher must carry a _target_ naming the teacher class "
@@ -399,6 +406,21 @@ class ActorConfig(BaseConfig):
                 "self_distillation.pg_coef needs policy_loss.loss_mode=sdpo, loss_agg_mode=seq-mean-token-mean and "
                 f"ppo_num_mini_batches, got {self.policy_loss.loss_mode}, {self.loss_agg_mode} and "
                 f"{self.ppo_num_mini_batches}"
+            )
+        if self.self_distillation.contrast_gate is not None and (
+            self.policy_loss.loss_mode != "sdpo"
+            or self.loss_agg_mode != "token-mean"
+            or self.self_distillation.pg_coef > 0
+            or self.self_distillation.success_nll_coef > 0
+            or self.use_kl_loss
+            or self.entropy_coeff != 0
+        ):
+            # the gradients of the whole update are rescaled to the mean over the kept tokens
+            raise ValueError(
+                "self_distillation.contrast_gate needs policy_loss.loss_mode=sdpo, loss_agg_mode=token-mean and the "
+                "distillation as the only loss term (pg_coef 0, success_nll_coef 0, use_kl_loss false, entropy_coeff "
+                f"0), got {self.policy_loss.loss_mode}, {self.loss_agg_mode}, {self.self_distillation.pg_coef}, "
+                f"{self.self_distillation.success_nll_coef}, {self.use_kl_loss} and {self.entropy_coeff}"
             )
         if not self.use_dynamic_bsz:
             if train_batch_size < self.ppo_mini_batch_size:

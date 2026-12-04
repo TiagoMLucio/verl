@@ -35,6 +35,7 @@ from torch.distributed.tensor import DTensor
 import verl.utils.torch_functional as verl_F
 from verl.models.transformers.monkey_patch import apply_monkey_patch
 from verl.trainer.config import CheckpointConfig
+from verl.trainer.ppo.core_algos import SDPO_KEPT_TOKENS_KEY
 from verl.utils import tensordict_utils as tu
 from verl.utils import trace_file
 from verl.utils.activation_offload import enable_activation_offloading
@@ -61,6 +62,7 @@ from verl.utils.fsdp_utils import (
     offload_fsdp_model_to_cpu,
     offload_fsdp_optimizer,
     replace_lora_wrapper,
+    scale_grads_,
 )
 from verl.utils.grad_split import grad_split_metrics, snapshot_grads, split_sums
 from verl.utils.memory_utils import retry_triton_module_loads, take_peak
@@ -756,6 +758,9 @@ class FSDPEngine(BaseEngine):
                 )
             output_lst.append(meta_info)
 
+        kept = [o["metrics"].pop(SDPO_KEPT_TOKENS_KEY, None) for o in output_lst]
+        kept = None if forward_only or not kept or None in kept else sum(kept)
+
         # postprocess and return
         output = postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
         if half_a is not None:
@@ -764,6 +769,12 @@ class FSDPEngine(BaseEngine):
             torch.distributed.all_reduce(counts, group=self.get_data_parallel_group())
             # listed like a micro-batch metric: the dp gather nests each rank's list, which train_mini_batch flattens
             output["metrics"].update({key: [value] for key, value in grad_split_metrics(*sums, *counts.tolist()).items()})
+        if kept is not None:
+            # the loss divided by batch_num_tokens: its gate's kept count is known only after every forward
+            kept = torch.tensor(kept, dtype=torch.float64, device=get_device_id())
+            torch.distributed.all_reduce(kept, group=self.get_data_parallel_group())
+            if kept.item() > 0:
+                scale_grads_(self.module.parameters(), batch_num_tokens.item() / kept.item())
         return output
 
     def forward_step(self, micro_batch: TensorDict, loss_function, forward_only):

@@ -172,6 +172,7 @@ actor_rollout_ref:
       pg_failures: true
       sd_coef: 1.0
       sd_decay: null
+      contrast_gate: null
       _recursive_: false
       teacher:
         _target_: verl.trainer.ppo.sdpo.RepromptTeacher

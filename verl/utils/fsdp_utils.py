@@ -632,6 +632,14 @@ def fsdp2_clip_grad_norm_(parameters, max_norm, norm_type=2.0, error_if_nonfinit
     return total_norm
 
 
+@torch.no_grad()
+def scale_grads_(parameters, scale: float) -> None:
+    """Multiply every gradient (under FSDP2 a rank's own shard of it) by ``scale`` in place."""
+    for p in parameters:
+        if p.grad is not None:
+            (p.grad.to_local() if isinstance(p.grad, DTensor) else p.grad).mul_(scale)
+
+
 def layered_summon_lora_params(fsdp_module) -> OrderedDict:
     from peft.utils.save_and_load import get_peft_model_state_dict
 

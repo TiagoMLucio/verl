@@ -19,6 +19,7 @@ import torch
 from tensordict import TensorDict
 
 from verl.trainer.ppo.core_algos import (
+    SDPO_KEPT_TOKENS_KEY,
     SDPO_SPAN_ROWS_KEY,
     agg_loss,
     compute_outcome_nll_loss,
@@ -531,6 +532,7 @@ def sdpo_ppo_loss(
 
     # records, not a scalar: they ride the metrics dict out of the update untouched
     span_rows = metrics.pop(SDPO_SPAN_ROWS_KEY, None)
+    kept_tokens = metrics.pop(SDPO_KEPT_TOKENS_KEY, None)
     # '__sum' pairs must add across micro-batches; everything else is a per-micro-batch mean.
     # aggregate_dp averages SUM metrics over ranks, so the dp factor restores the global count
     summed = {k: v * data["dp_size"] for k, v in metrics.items() if k.endswith("__sum")}
@@ -540,6 +542,8 @@ def sdpo_ppo_loss(
     metrics.update(Metric.from_dict(summed, aggregation=AggregationType.SUM))
     if span_rows:
         metrics[SDPO_SPAN_ROWS_KEY] = span_rows
+    if kept_tokens is not None:
+        metrics[SDPO_KEPT_TOKENS_KEY] = kept_tokens
     metrics["actor/pg_loss"] = Metric(value=loss, aggregation=metric_aggregation)
     for key, value in loss_like.items():
         metrics[key] = Metric(value=value, aggregation=metric_aggregation)
